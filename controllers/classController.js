@@ -116,8 +116,31 @@ async function findClassConflict({ schoolId, id = null, name, orderNumber, strea
 // ──────────────────────────────────────────────────────────────────────────
 exports.list = async (req, res, next) => {
   try {
-    const { is_active } = req.query;
+    const { is_active, session_id } = req.query;
     const schoolId      = req.user.school_id;
+
+    // Resolve session if specified or default to current
+    const session = session_id
+      ? await (async () => {
+          const [[s]] = await sequelize.query(
+            `SELECT id, name FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1`,
+            { replacements: { id: Number(session_id), schoolId } }
+          );
+          return s;
+        })()
+      : await currentSessionId(schoolId);
+    const resolvedSessionId = session?.id || null;
+
+    const replacements = {
+      schoolId,
+      isActive: is_active === 'true',
+      sessionId: resolvedSessionId,
+    };
+
+    const sessionEnrollmentFilter = resolvedSessionId ? 'AND e.session_id = :sessionId' : '';
+    const sessionEnrollmentSubquery = resolvedSessionId
+      ? `(SELECT COUNT(*)::int FROM enrollments WHERE class_id = c.id AND status = 'active' AND session_id = :sessionId)`
+      : `(SELECT COUNT(*)::int FROM enrollments WHERE class_id = c.id AND status = 'active')`;
 
     const [classes] = await sequelize.query(`
       SELECT
@@ -130,10 +153,10 @@ exports.list = async (req, res, next) => {
         c.description,
         c.is_active,
         c.created_at, c.updated_at,
-        COUNT(DISTINCT s.id)  FILTER (WHERE s.is_deleted = false) AS section_count,
-        SUM(s.capacity)       FILTER (WHERE s.is_deleted = false) AS total_capacity,
-        COUNT(DISTINCT sub.id) FILTER (WHERE sub.is_deleted = false) AS subject_count,
-        COUNT(DISTINCT e.id)   FILTER (WHERE e.status = 'active') AS student_count,
+        (SELECT COUNT(*)::int FROM sections WHERE class_id = c.id AND is_deleted = false) AS section_count,
+        (SELECT COALESCE(SUM(capacity), 0)::int FROM sections WHERE class_id = c.id AND is_deleted = false) AS total_capacity,
+        (SELECT COUNT(*)::int FROM subjects WHERE class_id = c.id AND is_deleted = false) AS subject_count,
+        ${sessionEnrollmentSubquery} AS student_count,
         (
           SELECT COALESCE(
             jsonb_agg(
@@ -152,34 +175,20 @@ exports.list = async (req, res, next) => {
             AND ss.is_deleted = false
         ) AS sections
       FROM classes c
-      LEFT JOIN sections    s   ON s.class_id   = c.id
-      LEFT JOIN subjects    sub ON sub.class_id  = c.id
-      LEFT JOIN enrollments e   ON e.class_id    = c.id
       WHERE c.school_id   = :schoolId
         AND c.is_deleted = false
         ${is_active !== undefined ? 'AND c.is_active = :isActive' : ''}
-      GROUP BY c.id
       ORDER BY c.order_number ASC;
-    `, {
-      replacements: {
-        schoolId,
-        isActive: is_active === 'true',
-      },
-    });
+    `, { replacements });
 
-    // Summary stats
+    // Summary stats (scalar subqueries: fast and avoids Cartesian product)
     const [stats] = await sequelize.query(`
       SELECT
-        COUNT(DISTINCT c.id)   AS total_classes,
-        COUNT(DISTINCT s.id)   AS total_sections,
-        COUNT(DISTINCT sub.id) AS total_subjects,
-        COUNT(DISTINCT e.id)   AS total_students
-      FROM classes c
-      LEFT JOIN sections    s   ON s.class_id  = c.id  AND s.is_deleted = false
-      LEFT JOIN subjects    sub ON sub.class_id = c.id  AND sub.is_deleted = false
-      LEFT JOIN enrollments e   ON e.class_id   = c.id  AND e.status      = 'active'
-      WHERE c.school_id = :schoolId AND c.is_deleted = false;
-    `, { replacements: { schoolId } });
+        (SELECT COUNT(*)::int FROM classes WHERE school_id = :schoolId AND is_deleted = false) AS total_classes,
+        (SELECT COUNT(*)::int FROM sections s JOIN classes c ON c.id = s.class_id WHERE c.school_id = :schoolId AND s.is_deleted = false AND c.is_deleted = false) AS total_sections,
+        (SELECT COUNT(*)::int FROM subjects sub JOIN classes c ON c.id = sub.class_id WHERE c.school_id = :schoolId AND sub.is_deleted = false AND c.is_deleted = false) AS total_subjects,
+        (SELECT COUNT(*)::int FROM enrollments e JOIN classes c ON c.id = e.class_id WHERE c.school_id = :schoolId AND e.status = 'active' ${sessionEnrollmentFilter}) AS total_students;
+    `, { replacements });
 
     return res.ok({ classes, stats: stats[0] });
   } catch (err) { next(err); }
@@ -315,13 +324,25 @@ exports.getById = async (req, res, next) => {
 
     if (!cls) return res.fail('Class not found.', [], 404);
 
-    // Enrich sections with enrolled count
+    const requestedSessionId = req.query.session_id ? Number(req.query.session_id) : null;
+    const session = requestedSessionId
+      ? await (async () => {
+          const [[s]] = await sequelize.query(
+            `SELECT id, name FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1`,
+            { replacements: { id: requestedSessionId, schoolId } }
+          );
+          return s;
+        })()
+      : await currentSessionId(schoolId);
+
+    // Enrich sections with enrolled count for the resolved session
     const [sectionCounts] = await sequelize.query(`
-      SELECT section_id, COUNT(*) AS enrolled
+      SELECT section_id, COUNT(*)::int AS enrolled
       FROM enrollments
       WHERE class_id = :classId AND status = 'active'
+        ${session?.id ? 'AND session_id = :sessionId' : ''}
       GROUP BY section_id;
-    `, { replacements: { classId: id } });
+    `, { replacements: { classId: id, sessionId: session?.id || null } });
 
     const countMap = {};
     sectionCounts.forEach(r => { countMap[r.section_id] = parseInt(r.enrolled); });
@@ -371,6 +392,16 @@ exports.update = async (req, res, next) => {
 
     if (nextMinAge !== null && nextMaxAge !== null && nextMaxAge <= nextMinAge) {
       return res.fail('Max age must be greater than min age', [], 400);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updateData, 'min_age')) {
+      updateData.min_age = nextMinAge;
+    }
+    if (Object.prototype.hasOwnProperty.call(updateData, 'max_age')) {
+      updateData.max_age = nextMaxAge;
+    }
+    if (Object.prototype.hasOwnProperty.call(updateData, 'description')) {
+      updateData.description = updateData.description || null;
     }
 
     // Check order_number conflict if changing
@@ -538,20 +569,43 @@ exports.getSections = async (req, res, next) => {
   try {
     const { id } = req.params;
     const schoolId = req.user.school_id;
+    const requestedSessionId = req.query.session_id ? Number(req.query.session_id) : null;
+    const session = requestedSessionId
+      ? await (async () => {
+          const [[s]] = await sequelize.query(
+            `SELECT id, name FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1`,
+            { replacements: { id: requestedSessionId, schoolId } }
+          );
+          return s;
+        })()
+      : await currentSessionId(schoolId);
+
+    const replacements = { schoolId, sessionId: session?.id || null };
+    const sessionEnrollmentFilter = session?.id ? 'AND e.session_id = :sessionId' : '';
 
     let queryStr = `
       SELECT
         s.id, s.name, s.capacity, s.is_active, s.class_teacher_id,
         c.name AS class_name,
         CONCAT(u.first_name, ' ', u.last_name) AS class_teacher_name,
-        COUNT(e.id) FILTER (WHERE e.status = 'active') AS enrolled_count
+        CASE
+          WHEN u.id IS NOT NULL THEN
+            jsonb_build_object(
+              'id', u.id,
+              'first_name', u.first_name,
+              'last_name', u.last_name,
+              'profile_photo', u.profile_photo,
+              'name', CONCAT(u.first_name, ' ', u.last_name)
+            )
+          ELSE NULL
+        END AS "classTeacher",
+        COUNT(e.id) FILTER (WHERE e.status = 'active' ${sessionEnrollmentFilter}) AS enrolled_count
       FROM sections s
       JOIN classes c ON c.id = s.class_id
       LEFT JOIN enrollments e ON e.section_id = s.id
       LEFT JOIN teachers u ON u.id = s.class_teacher_id
       WHERE c.school_id = :schoolId AND s.is_deleted = false
     `;
-    const replacements = { schoolId };
 
     if (id !== undefined) {
       // Verify class belongs to school
@@ -563,7 +617,7 @@ exports.getSections = async (req, res, next) => {
     }
 
     queryStr += `
-      GROUP BY s.id, c.name, u.first_name, u.last_name
+      GROUP BY s.id, c.name, u.id, u.first_name, u.last_name, u.profile_photo
       ORDER BY c.name ASC, s.name ASC;
     `;
 
@@ -1061,10 +1115,24 @@ exports.createSection = async (req, res, next) => {
 
     const section = await Section.create({
       class_id: id,
-      name,
-      capacity,
+      name: name.trim(),
+      capacity: capacity || 40,
       class_teacher_id: class_teacher_id || null
     });
+
+    await writeAuditLog(sequelize, {
+      tableName : 'sections',
+      recordId  : section.id,
+      changes   : [
+        { field: 'class_id', oldValue: null, newValue: id },
+        { field: 'name', oldValue: null, newValue: name.trim() },
+        { field: 'capacity', oldValue: null, newValue: capacity || 40 },
+        { field: 'class_teacher_id', oldValue: null, newValue: class_teacher_id || null },
+      ],
+      reason: `Section "${name.trim()}" added to class "${cls.name}"`,
+      ...auditCtx(req),
+    });
+
     invalidateClassCache(schoolId, id);
     return res.ok(section, 'Section added successfully.', 201);
   } catch (err) { next(err); }
@@ -1086,6 +1154,21 @@ exports.updateSection = async (req, res, next) => {
     const section = await Section.findOne({ where: { id: sectionId, class_id: id } });
     if (!section) return res.fail('Section not found.', [], 404);
 
+    if (name && name.trim().toLowerCase() !== section.name.toLowerCase()) {
+      const [[nameConflict]] = await sequelize.query(`
+        SELECT id FROM sections
+        WHERE class_id = :classId
+          AND id <> :sectionId
+          AND LOWER(name) = :name
+          AND is_deleted = false
+        LIMIT 1;
+      `, { replacements: { classId: id, sectionId, name: name.trim().toLowerCase() } });
+
+      if (nameConflict) {
+        return res.fail(`Section "${name.trim()}" already exists in this class.`, [], 409);
+      }
+    }
+
     if (class_teacher_id) {
       const [[teacherCheck]] = await sequelize.query(`
         SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_deleted = false AND is_active = true LIMIT 1;
@@ -1095,12 +1178,29 @@ exports.updateSection = async (req, res, next) => {
       }
     }
 
-    const updates = { name, capacity, is_active };
+    const updates = {};
+    if (name !== undefined) updates.name = name.trim();
+    if (capacity !== undefined) updates.capacity = Number(capacity);
+    if (is_active !== undefined) updates.is_active = Boolean(is_active);
     if (Object.prototype.hasOwnProperty.call(req.body, 'class_teacher_id')) {
-      updates.class_teacher_id = class_teacher_id || null;
+      updates.class_teacher_id = class_teacher_id ? Number(class_teacher_id) : null;
     }
 
+    const watchFields = ['name', 'capacity', 'is_active', 'class_teacher_id'];
+    const changes = diffFields(section.toJSON(), updates, watchFields);
+
     await section.update(updates);
+
+    if (changes.length > 0) {
+      await writeAuditLog(sequelize, {
+        tableName : 'sections',
+        recordId  : section.id,
+        changes,
+        reason    : req.body.reason || `Section "${section.name}" updated`,
+        ...auditCtx(req),
+      });
+    }
+
     invalidateClassCache(schoolId, id);
     return res.ok(section, 'Section updated successfully.');
   } catch (err) { next(err); }
@@ -1134,6 +1234,15 @@ exports.deleteSection = async (req, res, next) => {
     }
 
     await section.update({ is_deleted: true });
+
+    await writeAuditLog(sequelize, {
+      tableName : 'sections',
+      recordId  : section.id,
+      changes   : [{ field: 'is_deleted', oldValue: false, newValue: true }],
+      reason    : req.body.reason || `Section "${section.name}" deleted from class "${cls.name}"`,
+      ...auditCtx(req),
+    });
+
     invalidateClassCache(schoolId, id);
     return res.ok({}, 'Section deleted successfully.');
   } catch (err) { next(err); }

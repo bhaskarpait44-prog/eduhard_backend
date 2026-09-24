@@ -13,7 +13,8 @@ const createClassRules = [
   body('stream')
     .optional({ nullable: true, checkFalsy: true })
     .trim()
-    .isString().withMessage('Stream must be a valid string'),
+    .isString().withMessage('Stream must be a valid string')
+    .isLength({ max: 50 }).withMessage('Stream max 50 chars'),
   body('display_name')
     .optional({ nullable: true })
     .trim()
@@ -50,7 +51,8 @@ const updateClassRules = [
   body('stream')
     .optional({ nullable: true, checkFalsy: true })
     .trim()
-    .isString().withMessage('Stream must be a valid string'),
+    .isString().withMessage('Stream must be a valid string')
+    .isLength({ max: 50 }).withMessage('Stream max 50 chars'),
   body('display_name')
     .optional({ nullable: true })
     .trim()

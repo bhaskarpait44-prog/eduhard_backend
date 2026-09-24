@@ -72,6 +72,12 @@ Teacher.belongsTo(School, { foreignKey: 'school_id', as: 'school' });
 School.hasMany(Student, { foreignKey: 'school_id', as: 'students' });
 Student.belongsTo(School, { foreignKey: 'school_id', as: 'school' });
 
+School.hasMany(Class, { foreignKey: 'school_id', as: 'classes' });
+Class.belongsTo(School, { foreignKey: 'school_id', as: 'school' });
+
+Class.belongsTo(User, { foreignKey: 'created_by', as: 'creator' });
+Class.belongsTo(User, { foreignKey: 'updated_by', as: 'updater' });
+
 // Session
 Session.hasOne(SessionWorkingDay, { foreignKey: 'session_id', as: 'working_days' });
 SessionWorkingDay.belongsTo(Session, { foreignKey: 'session_id' });
