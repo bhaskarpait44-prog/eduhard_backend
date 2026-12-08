@@ -3,10 +3,10 @@
 const router = require('express').Router();
 const { body, param } = require('express-validator');
 const validate = require('../middlewares/validate');
-const { requireAdmin } = require('../middlewares/auth');
+const { requireAdmin, requireRole } = require('../middlewares/auth');
 const ctrl = require('../controllers/streamController');
 
-router.get('/', requireAdmin, ctrl.list);
+router.get('/', requireRole('admin', 'teacher', 'accountant', 'receptionist'), ctrl.list);
 
 router.post('/', requireAdmin, [
   body('name')

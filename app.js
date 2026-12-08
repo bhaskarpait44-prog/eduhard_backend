@@ -101,6 +101,7 @@ app.use('/api', authenticate, attachUserPermissions, enforcePasswordChange);
 app.use('/api/dashboard', require('./routes/dashboard'));
 app.use('/api/settings', require('./routes/settings'));
 app.use('/api/students', require('./routes/students'));
+app.use('/api/scanner', require('./routes/scanner'));
 app.use('/api/sessions', require('./routes/sessions'));
 app.use('/api/classes', require('./routes/classes'));
 app.use('/api/sections', require('./routes/sections'));

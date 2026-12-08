@@ -4,9 +4,10 @@ const router   = require('express').Router();
 const { body, param } = require('express-validator');
 const validate = require('../middlewares/validate');
 const { requireAdmin } = require('../middlewares/auth');
+const { requirePermission } = require('../middlewares/checkPermission');
 const ctrl     = require('../controllers/enrollmentController');
 
-router.post('/',          requireAdmin, [
+router.post('/',          requirePermission('students.create'), [
   body('student_id').isInt(),
   body('session_id').isInt(),
   body('class_id').isInt(),

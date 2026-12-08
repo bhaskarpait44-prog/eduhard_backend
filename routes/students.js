@@ -84,7 +84,7 @@ router.post('/',                  requirePermission('students.create'), upload.f
 
 router.get('/',                   requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), cache(300), ctrl.list);
 
-router.get('/:id',                requireRole('admin', 'teacher', 'receptionist', 'librarian'), cache(600), [
+router.get('/:id',                requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), cache(600), [
   param('id').isInt(),
 ], validate, ctrl.getById);
 
@@ -148,7 +148,7 @@ router.get('/:id/history',        requireRole('admin', 'teacher', 'receptionist'
   param('id').isInt(),
 ], validate, ctrl.getHistory);
 
-router.get('/:id/admission-form', requireRole('admin', 'teacher', 'receptionist', 'librarian'), [
+router.get('/:id/admission-form', requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), [
   param('id').isInt(),
 ], validate, ctrl.downloadAdmissionForm);
 
