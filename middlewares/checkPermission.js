@@ -27,6 +27,7 @@ async function loadUserPermissions(userId, userRole = null) {
 
   const tableName = userRole === 'teacher' ? 'teacher_permissions' : 'user_permissions';
   const idColumn = userRole === 'teacher' ? 'teacher_id' : 'user_id';
+  const auditTable = userRole === 'teacher' ? 'teachers' : 'users';
 
   const [rows] = await sequelize.query(`
     SELECT p.name
@@ -37,8 +38,24 @@ async function loadUserPermissions(userId, userRole = null) {
 
   const permsArray = rows.map(r => r.name);
   const perms = new Set(permsArray);
-  const defaults = DEFAULT_ROLE_PERMISSIONS[userRole] || [];
-  defaults.forEach((permission) => perms.add(permission));
+
+  // Only fall back to role defaults if the user has no explicit permission rows
+  // and no explicit permission configuration in audit_logs (legacy accounts).
+  if (permsArray.length === 0) {
+    const [[auditRow]] = await sequelize.query(`
+      SELECT 1 AS configured
+      FROM audit_logs
+      WHERE table_name = :auditTable
+        AND record_id = :userId
+        AND field_name = 'permissions'
+      LIMIT 1;
+    `, { replacements: { auditTable, userId } });
+
+    if (!auditRow?.configured) {
+      const defaults = DEFAULT_ROLE_PERMISSIONS[userRole] || [];
+      defaults.forEach((permission) => perms.add(permission));
+    }
+  }
   
   // Save to Redis
   if (redis.status === 'ready') {

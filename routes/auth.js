@@ -451,6 +451,7 @@ router.post('/login',
 );
 
 router.post('/change-password',
+  authenticate,
   [
     body('currentPassword').notEmpty(),
     body('newPassword').isLength({ min: 8 }).withMessage('New password must be at least 8 characters long'),
@@ -488,7 +489,7 @@ router.post('/change-password',
           const userEmail = req.user.email;
           if (userEmail) {
             if (table === 'teachers') {
-              await sequelize.query(`UPDATE users SET password_hash = :hash, updated_at = NOW() WHERE LOWER(email) = :email AND is_deleted = false`, { replacements: { hash, email: userEmail.toLowerCase() } });
+              await sequelize.query(`UPDATE users SET password_hash = :hash, force_password_change = false, updated_at = NOW() WHERE LOWER(email) = :email AND is_deleted = false`, { replacements: { hash, email: userEmail.toLowerCase() } });
             } else if (table === 'users') {
               await sequelize.query(`UPDATE teachers SET password_hash = :hash, force_password_change = false, last_password_change = NOW(), updated_at = NOW() WHERE LOWER(email) = :email AND is_deleted = false`, { replacements: { hash, email: userEmail.toLowerCase() } });
             }

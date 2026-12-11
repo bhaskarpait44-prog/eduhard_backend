@@ -144,7 +144,7 @@ const authenticate = async (req, res, next) => {
 
     if (decoded.role === 'teacher') {
       const [[teacher]] = await sequelize.query(`
-        SELECT id, school_id, first_name, last_name, email, is_active, is_deleted
+        SELECT id, school_id, first_name, last_name, email, is_active, is_deleted, force_password_change
         FROM teachers
         WHERE id = :id AND is_deleted = false
         LIMIT 1;
@@ -166,6 +166,7 @@ const authenticate = async (req, res, next) => {
         email: teacher.email,
         role: 'teacher',
         is_active: teacher.is_active,
+        force_password_change: Boolean(teacher.force_password_change),
       };
       trackOnlineStatus(req.user);
       return next();
@@ -202,7 +203,7 @@ const authenticate = async (req, res, next) => {
     }
 
     const [[user]] = await sequelize.query(`
-      SELECT id, school_id, name, email, role, is_active
+      SELECT id, school_id, name, email, role, is_active, force_password_change
       FROM users
       WHERE id = :id
       LIMIT 1;
@@ -220,6 +221,7 @@ const authenticate = async (req, res, next) => {
     req.user = {
       ...user,
       role: normalizeUserRole(user.role),
+      force_password_change: Boolean(user.force_password_change),
     };
 
     trackOnlineStatus(req.user);

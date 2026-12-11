@@ -4,17 +4,67 @@ const sequelize = require('../config/database');
 const { retroactiveHoliday, _internal } = require('../utils/attendanceCalculator');
 const { invalidateCache } = require('../middlewares/cache');
 
+const DAY_KEYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+
+function normalizeWorkingDays(wd = {}) {
+  return {
+    monday    : wd.monday    ?? true,
+    tuesday   : wd.tuesday   ?? true,
+    wednesday : wd.wednesday ?? true,
+    thursday  : wd.thursday  ?? true,
+    friday    : wd.friday    ?? true,
+    saturday  : wd.saturday  ?? false,
+    sunday    : wd.sunday    ?? false,
+  };
+}
+
+function hasAtLeastOneWorkingDay(wd) {
+  return DAY_KEYS.some(day => Boolean(wd[day]));
+}
+
+async function fetchSessionWithWorkingDays(id, schoolId, transaction) {
+  const [[row]] = await sequelize.query(`
+    SELECT s.id, s.name, s.start_date, s.end_date, s.status, s.is_current, s.is_locked,
+           wd.monday, wd.tuesday, wd.wednesday, wd.thursday, wd.friday, wd.saturday, wd.sunday
+    FROM sessions s
+    LEFT JOIN session_working_days wd ON wd.session_id = s.id
+    WHERE s.id = :id AND s.school_id = :schoolId
+    LIMIT 1;
+  `, { replacements: { id, schoolId }, transaction });
+  return row || null;
+}
+
 // ── POST /api/sessions ───────────────────────────────────────────────────────
 exports.create = async (req, res, next) => {
   try {
-    const { name, start_date, end_date, working_days } = req.body;
+    const { start_date, end_date, working_days } = req.body;
+    const name = String(req.body.name || '').trim();
     const schoolId = req.user.school_id;
+
+    if (!name) {
+      return res.fail('Session name is required.');
+    }
 
     if (new Date(end_date) <= new Date(start_date)) {
       return res.fail('end_date must be after start_date.');
     }
 
+    const wdConfig = normalizeWorkingDays(working_days);
+    if (!hasAtLeastOneWorkingDay(wdConfig)) {
+      return res.fail('At least one working day must be selected.');
+    }
+
     const session = await sequelize.transaction(async (t) => {
+      const [[dupName]] = await sequelize.query(`
+        SELECT id FROM sessions
+        WHERE school_id = :schoolId AND LOWER(name) = LOWER(:name)
+        LIMIT 1;
+      `, { replacements: { schoolId, name }, transaction: t });
+
+      if (dupName) {
+        throw { name: 'CustomError', message: 'A session with this name already exists for your school.', status: 400 };
+      }
+
       // Check for overlapping sessions
       const [[overlap]] = await sequelize.query(`
         SELECT id FROM sessions
@@ -41,13 +91,13 @@ exports.create = async (req, res, next) => {
       `, {
         replacements: {
           sid : newSession.id,
-          mon : working_days.monday    ?? true,
-          tue : working_days.tuesday   ?? true,
-          wed : working_days.wednesday ?? true,
-          thu : working_days.thursday  ?? true,
-          fri : working_days.friday    ?? true,
-          sat : working_days.saturday  ?? false,
-          sun : working_days.sunday    ?? false,
+          mon : wdConfig.monday,
+          tue : wdConfig.tuesday,
+          wed : wdConfig.wednesday,
+          thu : wdConfig.thursday,
+          fri : wdConfig.friday,
+          sat : wdConfig.saturday,
+          sun : wdConfig.sunday,
         },
         transaction: t,
       });
@@ -66,17 +116,7 @@ exports.create = async (req, res, next) => {
         device: (req.headers['user-agent'] || '').slice(0, 299)
       }, transaction: t });
 
-      // Fetch full refreshed session data to return (matching list format)
-      const [[session]] = await sequelize.query(`
-        SELECT s.id, s.name, s.start_date, s.end_date, s.status, s.is_current, s.is_locked,
-               wd.monday, wd.tuesday, wd.wednesday, wd.thursday, wd.friday, wd.saturday, wd.sunday
-        FROM sessions s
-        LEFT JOIN session_working_days wd ON wd.session_id = s.id
-        WHERE s.id = :id
-        LIMIT 1;
-      `, { replacements: { id: newSession.id }, transaction: t });
-
-      return session;
+      return fetchSessionWithWorkingDays(newSession.id, schoolId, t);
     });
 
     res.ok(session, 'Session created.', 201);
@@ -196,7 +236,7 @@ exports.activate = async (req, res, next) => {
     const sessionData = await sequelize.transaction(async (t) => {
       // 1. Verify target session exists and belongs to this school
       const [[target]] = await sequelize.query(`
-        SELECT id, name, status FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1;
+        SELECT id, name, status, is_current FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1;
       `, { replacements: { id, schoolId: req.user.school_id }, transaction: t });
 
       if (!target) throw { name: 'CustomError', message: 'Session not found.', status: 404 };
@@ -205,12 +245,12 @@ exports.activate = async (req, res, next) => {
         throw { name: 'CustomError', message: `Cannot activate a session that is ${target.status}. Only ${validStatuses.join(' or ')} sessions can be activated.`, status: 400 };
       }
 
-      // 2. Only one session can be current per school
+      // 2. Only one session can be current per school (skip closing self if unlocking current locked session)
       const [[current]] = await sequelize.query(`
         SELECT id, name FROM sessions WHERE school_id = :schoolId AND is_current = true;
       `, { replacements: { schoolId: req.user.school_id }, transaction: t });
 
-      if (current) {
+      if (current && Number(current.id) !== Number(id)) {
         await sequelize.query(`
           UPDATE sessions SET is_current = false, status = 'closed', is_locked = false, updated_at = NOW()
           WHERE id = :id;
@@ -253,17 +293,7 @@ exports.activate = async (req, res, next) => {
         device: (req.headers['user-agent'] || '').slice(0, 299)
       }, transaction: t });
 
-      // Fetch refreshed session data to return
-      const [[session]] = await sequelize.query(`
-        SELECT s.id, s.name, s.start_date, s.end_date, s.status, s.is_current, s.is_locked,
-               wd.monday, wd.tuesday, wd.wednesday, wd.thursday, wd.friday, wd.saturday, wd.sunday
-        FROM sessions s
-        LEFT JOIN session_working_days wd ON wd.session_id = s.id
-        WHERE s.id = :id AND s.school_id = :schoolId
-        LIMIT 1;
-      `, { replacements: { id, schoolId: req.user.school_id }, transaction: t });
-
-      return session;
+      return fetchSessionWithWorkingDays(id, req.user.school_id, t);
     });
 
     res.ok(sessionData, `Session "${sessionData.name}" activated.`);
@@ -446,7 +476,7 @@ exports.lock = async (req, res, next) => {
       const [[updatedSession]] = await sequelize.query(`
         UPDATE sessions SET is_locked = true, status = 'locked', updated_at = NOW()
         WHERE id = :id AND school_id = :schoolId
-        RETURNING id, name, status, is_locked, is_current;
+        RETURNING id;
       `, { replacements: { id, schoolId }, transaction: t });
 
       await sequelize.query(`
@@ -464,7 +494,7 @@ exports.lock = async (req, res, next) => {
         device: (req.headers['user-agent'] || '').slice(0, 299)
       }, transaction: t });
 
-      return updatedSession;
+      return fetchSessionWithWorkingDays(updatedSession.id, schoolId, t);
     });
 
     res.ok(session, `Session "${session.name}" has been locked.`);
@@ -496,7 +526,7 @@ exports.unlock = async (req, res, next) => {
       const [[updatedSession]] = await sequelize.query(`
         UPDATE sessions SET is_locked = false, status = 'active', updated_at = NOW()
         WHERE id = :id AND school_id = :schoolId
-        RETURNING id, name, status, is_locked, is_current;
+        RETURNING id;
       `, { replacements: { id, schoolId }, transaction: t });
 
       await sequelize.query(`
@@ -514,7 +544,7 @@ exports.unlock = async (req, res, next) => {
         device: (req.headers['user-agent'] || '').slice(0, 299)
       }, transaction: t });
 
-      return updatedSession;
+      return fetchSessionWithWorkingDays(updatedSession.id, schoolId, t);
     });
 
     res.ok(session, `Session "${session.name}" has been unlocked and restored to active status.`);
@@ -531,11 +561,22 @@ exports.unlock = async (req, res, next) => {
 exports.update = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, start_date, end_date, working_days } = req.body;
+    const { start_date, end_date, working_days } = req.body;
+    const name = String(req.body.name || '').trim();
     const schoolId = req.user.school_id;
+
+    if (!name) {
+      return res.fail('Session name is required.');
+    }
 
     if (new Date(end_date) <= new Date(start_date)) {
       return res.fail('end_date must be after start_date.');
+    }
+
+    const hasWdPayload = working_days && typeof working_days === 'object' && Object.keys(working_days).length > 0;
+    const wdConfig = hasWdPayload ? normalizeWorkingDays(working_days) : null;
+    if (wdConfig && !hasAtLeastOneWorkingDay(wdConfig)) {
+      return res.fail('At least one working day must be selected.');
     }
 
     const updated = await sequelize.transaction(async (t) => {
@@ -549,6 +590,16 @@ exports.update = async (req, res, next) => {
       // FIX: use a whitelist — only upcoming or active sessions can be updated
       if (session.is_locked || !['upcoming', 'active'].includes(session.status)) {
         throw { name: 'CustomError', message: `Cannot update session: it is already ${session.status}.`, status: 400 };
+      }
+
+      const [[dupName]] = await sequelize.query(`
+        SELECT id FROM sessions
+        WHERE school_id = :schoolId AND id != :id AND LOWER(name) = LOWER(:name)
+        LIMIT 1;
+      `, { replacements: { schoolId, id, name }, transaction: t });
+
+      if (dupName) {
+        throw { name: 'CustomError', message: 'A session with this name already exists for your school.', status: 400 };
       }
 
       // 2. Check for overlaps (excluding this session)
@@ -597,7 +648,7 @@ exports.update = async (req, res, next) => {
 
       // 5. Update working days if provided
       // FIX: guard against empty object {} which would silently reset schedule to defaults
-      if (working_days && typeof working_days === 'object' && Object.keys(working_days).length > 0) {
+      if (wdConfig) {
         await sequelize.query(`
           UPDATE session_working_days
           SET monday = :mon, tuesday = :tue, wednesday = :wed, thursday = :thu, 
@@ -606,29 +657,19 @@ exports.update = async (req, res, next) => {
         `, {
           replacements: {
             id,
-            mon : working_days.monday    ?? true,
-            tue : working_days.tuesday   ?? true,
-            wed : working_days.wednesday ?? true,
-            thu : working_days.thursday  ?? true,
-            fri : working_days.friday    ?? true,
-            sat : working_days.saturday  ?? false,
-            sun : working_days.sunday    ?? false,
+            mon : wdConfig.monday,
+            tue : wdConfig.tuesday,
+            wed : wdConfig.wednesday,
+            thu : wdConfig.thursday,
+            fri : wdConfig.friday,
+            sat : wdConfig.saturday,
+            sun : wdConfig.sunday,
           },
           transaction: t,
         });
       }
 
-      // 6. Fetch refreshed session data to return
-      const [[updatedSession]] = await sequelize.query(`
-        SELECT s.id, s.name, s.start_date, s.end_date, s.status, s.is_current, s.is_locked,
-               wd.monday, wd.tuesday, wd.wednesday, wd.thursday, wd.friday, wd.saturday, wd.sunday
-        FROM sessions s
-        LEFT JOIN session_working_days wd ON wd.session_id = s.id
-        WHERE s.id = :id AND s.school_id = :schoolId
-        LIMIT 1;
-      `, { replacements: { id, schoolId }, transaction: t });
-
-      return updatedSession;
+      return fetchSessionWithWorkingDays(id, schoolId, t);
     });
 
     res.ok(updated, 'Session updated successfully.');
@@ -653,6 +694,10 @@ exports.updateWorkingDays = async (req, res, next) => {
     const schoolId = req.user.school_id;
 
     if (!working_days) return res.fail('Working days configuration required.');
+    const wdConfig = normalizeWorkingDays(working_days);
+    if (!hasAtLeastOneWorkingDay(wdConfig)) {
+      return res.fail('At least one working day must be selected.');
+    }
 
     const updated = await sequelize.transaction(async (t) => {
       // 1. Verify session ownership and status
@@ -675,13 +720,13 @@ exports.updateWorkingDays = async (req, res, next) => {
       `, {
         replacements: {
           id,
-          mon : working_days.monday    ?? true,
-          tue : working_days.tuesday   ?? true,
-          wed : working_days.wednesday ?? true,
-          thu : working_days.thursday  ?? true,
-          fri : working_days.friday    ?? true,
-          sat : working_days.saturday  ?? false,
-          sun : working_days.sunday    ?? false,
+          mon : wdConfig.monday,
+          tue : wdConfig.tuesday,
+          wed : wdConfig.wednesday,
+          thu : wdConfig.thursday,
+          fri : wdConfig.friday,
+          sat : wdConfig.saturday,
+          sun : wdConfig.sunday,
         },
         transaction: t,
       });
@@ -701,17 +746,7 @@ exports.updateWorkingDays = async (req, res, next) => {
         device: (req.headers['user-agent'] || '').slice(0, 299)
       }, transaction: t });
 
-      // 4. Fetch refreshed session data
-      const [[updatedSession]] = await sequelize.query(`
-        SELECT s.id, s.name, s.start_date, s.end_date, s.status, s.is_current, s.is_locked,
-               wd.monday, wd.tuesday, wd.wednesday, wd.thursday, wd.friday, wd.saturday, wd.sunday
-        FROM sessions s
-        LEFT JOIN session_working_days wd ON wd.session_id = s.id
-        WHERE s.id = :id AND s.school_id = :schoolId
-        LIMIT 1;
-      `, { replacements: { id, schoolId }, transaction: t });
-
-      return updatedSession;
+      return fetchSessionWithWorkingDays(id, schoolId, t);
     });
 
     res.ok(updated, 'Working days updated. Note: Historical attendance is not automatically adjusted.');

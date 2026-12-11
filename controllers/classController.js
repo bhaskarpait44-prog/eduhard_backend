@@ -302,11 +302,14 @@ exports.getById = async (req, res, next) => {
           as       : 'sections',
           where    : { is_deleted: false },
           required : false,
+          separate : true,
+          order    : [['name', 'ASC']],
           attributes: ['id', 'name', 'capacity', 'is_active', 'class_teacher_id'],
           include: [
             {
               model: sequelize.models.Teacher,
               as: 'classTeacher',
+              required: false,
               attributes: ['id', 'first_name', 'last_name', 'profile_photo'],
             }
           ]
@@ -1110,12 +1113,19 @@ exports.createSection = async (req, res, next) => {
       }
     }
 
-    const existing = await Section.findOne({ where: { class_id: id, name } });
-    if (existing) return res.fail(`Section "${name}" already exists in this class.`, [], 409);
+    const trimmedName = name.trim();
+    const [[existing]] = await sequelize.query(`
+      SELECT id FROM sections
+      WHERE class_id = :classId
+        AND LOWER(name) = :name
+        AND is_deleted = false
+      LIMIT 1;
+    `, { replacements: { classId: id, name: trimmedName.toLowerCase() } });
+    if (existing) return res.fail(`Section "${trimmedName}" already exists in this class.`, [], 409);
 
     const section = await Section.create({
       class_id: id,
-      name: name.trim(),
+      name: trimmedName,
       capacity: capacity || 40,
       class_teacher_id: class_teacher_id || null
     });
@@ -1175,6 +1185,25 @@ exports.updateSection = async (req, res, next) => {
       `, { replacements: { teacherId: class_teacher_id, schoolId } });
       if (!teacherCheck) {
         return res.fail('Class teacher not found or does not belong to this school.', [], 422);
+      }
+    }
+
+    if (capacity !== undefined) {
+      const session = await currentSessionId(schoolId);
+      const [[enrolledRow]] = await sequelize.query(`
+        SELECT COUNT(*)::int AS count
+        FROM enrollments
+        WHERE section_id = :sectionId
+          AND status = 'active'
+          ${session?.id ? 'AND session_id = :sessionId' : ''}
+      `, { replacements: { sectionId, sessionId: session?.id || null } });
+      const enrolledCount = Number(enrolledRow?.count || 0);
+      if (Number(capacity) < enrolledCount) {
+        return res.fail(
+          `Section "${section.name}" currently has ${enrolledCount} active enrolled student(s); capacity cannot be set below ${enrolledCount}.`,
+          [{ code: 'CAPACITY_BELOW_ENROLLED', enrolledCount }],
+          422
+        );
       }
     }
 

@@ -7,11 +7,11 @@ const redis = require('../config/redis');
 const { clearPermissionCache } = require('../middlewares/checkPermission');
 const profileVersioning = require('../utils/profileVersioning');
 const { normalizeUserRole } = require('../utils/roles');
-const { DEFAULT_ROLE_PERMISSIONS } = require('../utils/permissionConstants');
+const { DEFAULT_ROLE_PERMISSIONS, PERMISSION_DEFINITIONS } = require('../utils/permissionConstants');
 
 const ADMIN_ROLES = ['admin'];
 const MANAGEABLE_USER_ROLES = ['admin', 'teacher', 'accountant', 'student', 'parent', 'staff', 'librarian', 'receptionist'];
-const USER_MANAGEMENT_ALLOWED_ROLES = ['admin', 'teacher', 'accountant', 'student', 'parent', 'staff', 'librarian', 'receptionist'];
+const USER_MANAGEMENT_ALLOWED_ROLES = ['admin', 'teacher', 'accountant', 'parent', 'staff', 'librarian', 'receptionist'];
 const USER_ROLE_ENUM_NAME = 'enum_users_role';
 
 function parseId(uid) {
@@ -46,12 +46,11 @@ async function ensureUserRoleEnumValue(role, transaction) {
   `, transaction ? { transaction } : undefined);
 }
 
-function resolvePermissionNamesForRole(role, permissionNames = []) {
-  const normalized = Array.isArray(permissionNames)
-    ? permissionNames.filter(Boolean).map((name) => String(name).trim())
-    : [];
-  const defaults = DEFAULT_ROLE_PERMISSIONS[role] || [];
-  return [...new Set(normalized.length > 0 ? [...defaults, ...normalized] : defaults)];
+function resolvePermissionNamesForRole(role, permissionNames) {
+  if (Array.isArray(permissionNames)) {
+    return [...new Set(permissionNames.filter(Boolean).map((name) => String(name).trim()))];
+  }
+  return [...new Set(DEFAULT_ROLE_PERMISSIONS[role] || [])];
 }
 
 async function ensurePermissionsExist(permissionDefs, transaction) {
@@ -97,17 +96,36 @@ function canManage(caller, targetRole) {
 }
 
 // ── GET /api/admin/users ──────────────────────────────────────────────────
+const USER_LIST_SORT_COLUMNS = {
+  created_at : 'created_at',
+  name       : 'LOWER(name)',
+  role       : 'LOWER(role)',
+};
+
 exports.list = async (req, res, next) => {
   try {
-    const { search, role, status, page = 1, perPage = 20 } = req.query;
+    const {
+      search,
+      role,
+      status,
+      sortBy = 'created_at',
+      sortOrder = 'desc',
+      page = 1,
+      perPage = 20,
+    } = req.query;
     const schoolId = req.user.school_id;
-    const offset = (parseInt(page, 10) - 1) * parseInt(perPage, 10);
+    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+    const parsedPerPage = Math.min(100, Math.max(1, parseInt(perPage, 10) || 20));
+    const offset = (parsedPage - 1) * parsedPerPage;
+    const orderExpr = USER_LIST_SORT_COLUMNS[sortBy] || USER_LIST_SORT_COLUMNS.created_at;
+    const orderDir = String(sortOrder).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+
     const replacements = {
       schoolId,
       role: role || null,
       status: status || null,
       search: `%${search || ''}%`,
-      limit: parseInt(perPage, 10),
+      limit: parsedPerPage,
       offset,
     };
 
@@ -165,11 +183,10 @@ exports.list = async (req, res, next) => {
           AND t.is_deleted = false
         GROUP BY t.id
       ),
-      filtered_accounts AS (
+      search_status_accounts AS (
         SELECT *
         FROM portal_accounts
-        WHERE (:role IS NULL OR role = :role)
-          AND (
+        WHERE (
             :status IS NULL
             OR (:status = 'active' AND is_active = true)
             OR (:status = 'inactive' AND is_active = false)
@@ -180,6 +197,11 @@ exports.list = async (req, res, next) => {
             OR COALESCE(email, '') ILIKE :search
             OR COALESCE(employee_id, '') ILIKE :search
           )
+      ),
+      filtered_accounts AS (
+        SELECT *
+        FROM search_status_accounts
+        WHERE (:role IS NULL OR role = :role)
       )
     `;
 
@@ -193,14 +215,14 @@ exports.list = async (req, res, next) => {
       ${baseCte}
       SELECT *
       FROM filtered_accounts
-      ORDER BY created_at DESC
+      ORDER BY ${orderExpr} ${orderDir}, uid ASC
       LIMIT :limit OFFSET :offset;
     `, { replacements });
 
     const [roleCounts] = await sequelize.query(`
       ${baseCte}
       SELECT role, COUNT(*)::int AS cnt
-      FROM filtered_accounts
+      FROM search_status_accounts
       GROUP BY role;
     `, { replacements });
 
@@ -230,9 +252,9 @@ exports.list = async (req, res, next) => {
     return res.ok({
       users: usersWithOnlineStatus,
       pagination: {
-        page: parseInt(page), perPage: parseInt(perPage),
+        page: parsedPage, perPage: parsedPerPage,
         total: parseInt(cnt),
-        totalPages: Math.ceil(parseInt(cnt) / parseInt(perPage)),
+        totalPages: Math.ceil(parseInt(cnt) / parsedPerPage),
       },
       roleCounts: roleCounts.reduce((acc, r) => {
         const role = normalizeUserRole(r.role);
@@ -256,7 +278,7 @@ exports.create = async (req, res, next) => {
       force_password_change = true, employee_id, department,
       designation, joining_date, date_of_birth, gender, address,
       highest_qualification, specialization, university_name, graduation_year, years_of_experience,
-      internal_notes, permission_names = [], class_assignments = [],
+      internal_notes, permission_names, class_assignments = [],
       admission_no,
     } = req.body;
     const resolvedPermissionNames = resolvePermissionNamesForRole(role, permission_names);
@@ -385,6 +407,8 @@ exports.create = async (req, res, next) => {
           }
         }
 
+        await ensurePermissionsExist(PERMISSION_DEFINITIONS, t);
+
         const [perms] = await sequelize.query(
           `SELECT id, name FROM permissions WHERE name IN (:names);`,
           { replacements: { names: resolvedPermissionNames }, transaction: t }
@@ -481,11 +505,18 @@ exports.getById = async (req, res, next) => {
       is_online = val === '1';
     }
 
+    const resolvedRole = isTeacher ? 'teacher' : normalizeUserRole(user.role);
+    let effectivePermissionNames = userPerms.map(p => p.name);
+    if (resolvedRole !== 'admin' && effectivePermissionNames.length === 0) {
+      const { loadUserPermissions } = require('../middlewares/checkPermission');
+      effectivePermissionNames = Array.from(await loadUserPermissions(id, resolvedRole));
+    }
+
     return res.ok({
       ...user,
       id: uid,
-      role: isTeacher ? 'teacher' : normalizeUserRole(user.role),
-      permission_names: userPerms.map(p => p.name),
+      role: resolvedRole,
+      permission_names: effectivePermissionNames,
       permissions: userPerms,
       is_online,
     });
@@ -654,7 +685,8 @@ exports.updatePermissions = async (req, res, next) => {
     const tableName = isTeacher ? 'teachers' : 'users';
     const permissionTable = isTeacher ? 'teacher_permissions' : 'user_permissions';
     const permissionIdColumn = isTeacher ? 'teacher_id' : 'user_id';
-    const { permission_names = [] } = req.body;
+    const rawPerms = Array.isArray(req.body.permission_names) ? req.body.permission_names : [];
+    const permission_names = [...new Set(rawPerms.filter(Boolean).map(p => String(p).trim()))];
 
     const [[user]] = await sequelize.query(
       `SELECT id, ${isTeacher ? "'teacher' AS role" : "role"} FROM ${tableName} WHERE id = :id AND school_id = :schoolId AND is_deleted = false;`,
@@ -682,6 +714,8 @@ exports.updatePermissions = async (req, res, next) => {
       );
 
       if (permission_names.length > 0) {
+        await ensurePermissionsExist(PERMISSION_DEFINITIONS, t);
+
         const [perms] = await sequelize.query(
           `SELECT id, name FROM permissions WHERE name IN (:names);`,
           { replacements: { names: permission_names }, transaction: t }
@@ -947,6 +981,8 @@ exports.confirmImport = async (req, res, next) => {
           }
 
           if (resolvedPermissionNames.length > 0) {
+            await ensurePermissionsExist(PERMISSION_DEFINITIONS, transaction);
+
             const [perms] = await sequelize.query(
               `SELECT id FROM permissions WHERE name IN (:names);`,
               { replacements: { names: resolvedPermissionNames }, transaction }
@@ -1014,39 +1050,67 @@ exports.importStatus = async (req, res, next) => {
 
 // ── Permission Templates ──────────────────────────────────────────────────
 
+function parseTemplatePayload(body = {}) {
+  const name = String(body.name || '').trim();
+  const targetRole = String(body.target_role || 'custom').trim().toLowerCase() || 'custom';
+  const rawPerms = Array.isArray(body.permission_names)
+    ? body.permission_names
+    : (Array.isArray(body.permissions) ? body.permissions : []);
+  const permissionNames = [...new Set(rawPerms.filter(Boolean).map((p) => String(p).trim()))];
+  return { name, targetRole, permissionNames };
+}
+
+function formatTemplateRow(row) {
+  let perms = row.permission_names;
+  if (typeof perms === 'string') {
+    try { perms = JSON.parse(perms); } catch { perms = []; }
+  }
+  return {
+    ...row,
+    permission_names: Array.isArray(perms) ? perms : [],
+  };
+}
+
 exports.listPermissionTemplates = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
     const [templates] = await sequelize.query(`
-      SELECT pt.*, 
-             COALESCE(
-               JSON_AGG(p.name) FILTER (WHERE p.id IS NOT NULL), 
-               '[]'::json
-             ) AS permission_names
-      FROM permission_templates pt
-      LEFT JOIN LATERAL UNNEST(pt.permissions) AS p_name ON true
-      LEFT JOIN permissions p ON p.name = p_name
-      WHERE pt.school_id = :schoolId
-      GROUP BY pt.id
-      ORDER BY pt.name ASC;
+      SELECT id, school_id, name, target_role, permission_names, is_system, created_by, created_at, updated_at
+      FROM permission_templates
+      WHERE school_id = :schoolId
+      ORDER BY name ASC;
     `, { replacements: { schoolId } });
 
-    res.ok(templates);
+    res.ok(templates.map(formatTemplateRow));
   } catch (err) { next(err); }
 };
 
 exports.createPermissionTemplate = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
-    const { name, description, permissions } = req.body;
+    const { name, targetRole, permissionNames } = parseTemplatePayload(req.body);
+
+    if (!name) {
+      return res.fail('Template name is required.', [], 422);
+    }
 
     const [template] = await sequelize.query(`
-      INSERT INTO permission_templates (school_id, name, description, permissions, created_at, updated_at)
-      VALUES (:schoolId, :name, :description, :permissions, NOW(), NOW())
-      RETURNING *;
-    `, { replacements: { schoolId, name, description, permissions: permissions || [] } });
+      INSERT INTO permission_templates
+        (school_id, name, target_role, permission_names, is_system, created_by, created_at, updated_at)
+      VALUES
+        (:schoolId, :name, :targetRole, :permissionNames::jsonb, false, :createdBy, NOW(), NOW())
+      RETURNING id, school_id, name, target_role, permission_names, is_system, created_by, created_at, updated_at;
+    `, {
+      replacements: {
+        schoolId,
+        name,
+        targetRole,
+        permissionNames: JSON.stringify(permissionNames),
+        createdBy: req.user.id,
+      },
+    });
 
-    res.ok(template[0], 'Permission template created.', 201);
+    res.ok(formatTemplateRow(template[0]), 'Permission template created.', 201);
   } catch (err) { next(err); }
 };
 
@@ -1054,21 +1118,33 @@ exports.updatePermissionTemplate = async (req, res, next) => {
   try {
     const { id } = req.params;
     const schoolId = req.user.school_id;
-    const { name, description, permissions } = req.body;
+    const { name, targetRole, permissionNames } = parseTemplatePayload(req.body);
+
+    if (!name) {
+      return res.fail('Template name is required.', [], 422);
+    }
 
     const [result] = await sequelize.query(`
       UPDATE permission_templates SET
         name = :name,
-        description = :description,
-        permissions = :permissions,
+        target_role = :targetRole,
+        permission_names = :permissionNames::jsonb,
         updated_at = NOW()
       WHERE id = :id AND school_id = :schoolId
-      RETURNING *;
-    `, { replacements: { id, schoolId, name, description, permissions: permissions || [] } });
+      RETURNING id, school_id, name, target_role, permission_names, is_system, created_by, created_at, updated_at;
+    `, {
+      replacements: {
+        id,
+        schoolId,
+        name,
+        targetRole,
+        permissionNames: JSON.stringify(permissionNames),
+      },
+    });
 
     if (result.length === 0) return res.fail('Template not found.', [], 404);
 
-    res.ok(result[0], 'Permission template updated.');
+    res.ok(formatTemplateRow(result[0]), 'Permission template updated.');
   } catch (err) { next(err); }
 };
 
