@@ -43,7 +43,7 @@ router.patch('/:id/archive', requireAdmin, [
   param('id').isInt().withMessage('Session id must be integer'),
 ], validate, ctrl.archive);
 
-router.get('/:id/stats', requireAdmin, [
+router.get('/:id/stats', requireRole('admin', 'accountant'), [
   param('id').isInt().withMessage('Session id must be integer'),
 ], validate, ctrl.getStats);
 

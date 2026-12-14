@@ -33,12 +33,22 @@ const sequelize = require('../config/database');
 
 exports.logVisitor = async (req, res, next) => {
   try {
-    const { visitor_name, visitor_phone, purpose, whom_to_meet } = req.body;
+    const cleanName = typeof req.body.visitor_name === 'string' ? req.body.visitor_name.trim() : '';
+    const cleanPhone = typeof req.body.visitor_phone === 'string' && req.body.visitor_phone.trim()
+      ? req.body.visitor_phone.trim()
+      : null;
+    const cleanPurpose = typeof req.body.purpose === 'string' && req.body.purpose.trim()
+      ? req.body.purpose.trim()
+      : null;
+    const cleanWhom = typeof req.body.whom_to_meet === 'string' && req.body.whom_to_meet.trim()
+      ? req.body.whom_to_meet.trim()
+      : null;
+
     const schoolId = req.user.school_id;
     const userId = req.user.id;
 
-    if (!visitor_name) return res.fail('Visitor name is required.');
-    if (visitor_phone && !/^[0-9\+\-\s\(\)]{7,20}$/.test(visitor_phone)) {
+    if (!cleanName) return res.fail('Visitor name is required.');
+    if (cleanPhone && !/^[0-9\+\-\s\(\)]{7,20}$/.test(cleanPhone)) {
       return res.fail('Invalid phone number format.');
     }
 
@@ -51,7 +61,14 @@ exports.logVisitor = async (req, res, next) => {
         NOW(), :userId, NOW(), NOW()
       ) RETURNING *
     `, {
-      replacements: { schoolId, visitor_name, visitor_phone, purpose, whom_to_meet, userId }
+      replacements: {
+        schoolId,
+        visitor_name: cleanName,
+        visitor_phone: cleanPhone,
+        purpose: cleanPurpose,
+        whom_to_meet: cleanWhom,
+        userId,
+      }
     });
 
     res.ok(result[0], 'Visitor logged successfully.', 201);
@@ -87,12 +104,14 @@ exports.listVisitors = async (req, res, next) => {
       start_date, 
       end_date, 
       search,
-      status // 'inside' or 'all'
+      status // 'inside', 'checked_out', or 'all'
     } = req.query;
 
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
+    const offset = (pageNum - 1) * limitNum;
     let where = 'WHERE v.school_id = :schoolId AND v.is_deleted = false';
-    const replacements = { schoolId, limit: parseInt(limit), offset };
+    const replacements = { schoolId, limit: limitNum, offset };
 
     if (start_date && end_date) {
       where += ' AND DATE(v.check_in_time) BETWEEN :start_date AND :end_date';
@@ -101,18 +120,29 @@ exports.listVisitors = async (req, res, next) => {
     } else if (start_date) {
       where += ' AND DATE(v.check_in_time) >= :start_date';
       replacements.start_date = start_date;
-    } else {
-      // Default to today
+    } else if (end_date) {
+      where += ' AND DATE(v.check_in_time) <= :end_date';
+      replacements.end_date = end_date;
+    } else if (status !== 'inside') {
+      // Default to today unless specifically listing all currently inside visitors
       where += ' AND DATE(v.check_in_time) = CURRENT_DATE';
     }
 
-    if (search) {
-      where += ' AND (v.visitor_name ILIKE :search OR v.visitor_phone ILIKE :search OR v.purpose ILIKE :search)';
-      replacements.search = `%${search}%`;
+    const cleanSearch = typeof search === 'string' ? search.trim() : '';
+    if (cleanSearch) {
+      where += ` AND (
+        v.visitor_name ILIKE :search
+        OR COALESCE(v.visitor_phone, '') ILIKE :search
+        OR COALESCE(v.purpose, '') ILIKE :search
+        OR COALESCE(v.whom_to_meet, '') ILIKE :search
+      )`;
+      replacements.search = `%${cleanSearch}%`;
     }
 
     if (status === 'inside') {
       where += ' AND v.check_out_time IS NULL';
+    } else if (status === 'checked_out') {
+      where += ' AND v.check_out_time IS NOT NULL';
     }
 
     const [visitors] = await sequelize.query(`
@@ -132,9 +162,9 @@ exports.listVisitors = async (req, res, next) => {
       visitors,
       pagination: {
         total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        pages: Math.ceil(total / limit)
+        page: pageNum,
+        limit: limitNum,
+        pages: Math.ceil(total / limitNum)
       }
     });
   } catch (err) { next(err); }
@@ -143,18 +173,30 @@ exports.listVisitors = async (req, res, next) => {
 exports.getTodayStats = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
-    const today = new Date().toISOString().split('T')[0];
+    const requestedDate = typeof req.query.date === 'string' && req.query.date.trim()
+      ? req.query.date.trim()
+      : null;
+    const dateExpr = requestedDate ? ':targetDate::date' : 'CURRENT_DATE';
+    const replacements = requestedDate ? { schoolId, targetDate: requestedDate } : { schoolId };
 
     const [[stats]] = await sequelize.query(`
       SELECT 
-        COUNT(*)::int as total_today,
-        COUNT(check_out_time)::int as checked_out,
-        COUNT(*) FILTER (WHERE check_out_time IS NULL)::int as still_inside
+        COUNT(*) FILTER (WHERE DATE(check_in_time) = ${dateExpr})::int as total_today,
+        COUNT(check_out_time) FILTER (WHERE DATE(check_in_time) = ${dateExpr})::int as checked_out,
+        COUNT(*) FILTER (WHERE DATE(check_in_time) = ${dateExpr} AND check_out_time IS NULL)::int as still_inside,
+        COUNT(*) FILTER (WHERE check_out_time IS NULL)::int as total_inside,
+        COUNT(*) FILTER (WHERE DATE(check_in_time) < ${dateExpr} AND check_out_time IS NULL)::int as overdue_inside
       FROM visitors
-      WHERE school_id = :schoolId AND DATE(check_in_time) = :today AND is_deleted = false
-    `, { replacements: { schoolId, today } });
+      WHERE school_id = :schoolId AND is_deleted = false
+    `, { replacements });
 
-    res.ok(stats || { total_today: 0, checked_out: 0, still_inside: 0 });
+    res.ok(stats || {
+      total_today: 0,
+      checked_out: 0,
+      still_inside: 0,
+      total_inside: 0,
+      overdue_inside: 0,
+    });
   } catch (err) { next(err); }
 };
 
@@ -165,7 +207,7 @@ exports.deleteVisitor = async (req, res, next) => {
 
     const [result] = await sequelize.query(`
       UPDATE visitors SET is_deleted = true, updated_at = NOW()
-      WHERE id = :id AND school_id = :schoolId
+      WHERE id = :id AND school_id = :schoolId AND is_deleted = false
       RETURNING id
     `, { replacements: { id, schoolId } });
 

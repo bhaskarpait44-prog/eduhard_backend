@@ -4,7 +4,7 @@ const router = require('express').Router();
 const { body } = require('express-validator');
 const validate = require('../middlewares/validate');
 const ctrl = require('../controllers/accountantController');
-const { requirePermission } = require('../middlewares/checkPermission');
+const { requirePermission, attachUserPermissions } = require('../middlewares/checkPermission');
 const accountantValidators = require('../validators/accountantValidators');
 
 router.get('/dashboard', requirePermission('fees.view'), ctrl.getDashboard);
@@ -57,8 +57,19 @@ router.post('/receipts/:id/whatsapp', requirePermission('fees.view'), ctrl.whats
 
 router.get('/defaulters', requirePermission('fees.view'), ctrl.getDefaulters);
 router.get('/defaulters/download', requirePermission('fees.view'), ctrl.downloadDefaultersPdf);
-router.post('/defaulters/remind', requirePermission('fees.collect'), ctrl.sendDefaulterReminder);
-router.post('/defaulters/remind-bulk', requirePermission('fees.collect'), ctrl.sendBulkDefaulterReminder);
+router.get('/defaulters/reminders', requirePermission('fees.view'), ctrl.getReminderHistory);
+router.post('/defaulters/remind',
+  requirePermission('fees.collect'),
+  accountantValidators.defaulterReminderRules,
+  validate,
+  ctrl.sendDefaulterReminder
+);
+router.post('/defaulters/remind-bulk',
+  requirePermission('fees.collect'),
+  accountantValidators.defaulterReminderRules,
+  validate,
+  ctrl.sendBulkDefaulterReminder
+);
 
 router.get('/concessions', requirePermission('fees.waive'), ctrl.getConcessions);
 router.post('/concessions/apply', 
@@ -78,8 +89,18 @@ router.get('/reports/concessions', requirePermission('fees.report'), ctrl.getCon
 router.post('/reports/custom', requirePermission('reports.export'), ctrl.buildCustomReport);
 
 router.get('/carry-forward/eligible', requirePermission('fees.collect'), ctrl.getCarryForwardEligible);
-router.post('/carry-forward/single', requirePermission('fees.collect'), ctrl.carryForwardSingle);
-router.post('/carry-forward/bulk', requirePermission('fees.collect'), ctrl.carryForwardBulk);
+router.post('/carry-forward/single',
+  requirePermission('fees.collect'),
+  accountantValidators.carryForwardSingleRules,
+  validate,
+  ctrl.carryForwardSingle
+);
+router.post('/carry-forward/bulk',
+  requirePermission('fees.collect'),
+  accountantValidators.carryForwardBulkRules,
+  validate,
+  ctrl.carryForwardBulk
+);
 
 router.get('/refunds', requirePermission('fees.refund'), ctrl.getRefunds);
 router.post('/refunds/process', requirePermission('fees.refund'), ctrl.processRefund);
@@ -87,15 +108,33 @@ router.get('/refunds/report', requirePermission('fees.refund'), ctrl.getRefundRe
 
 router.get('/cheques', requirePermission('fees.collect'), ctrl.getCheques);
 router.get('/cheques/pending', requirePermission('fees.collect'), ctrl.getPendingCheques);
-router.post('/cheques/:id/clear', requirePermission('fees.collect'), ctrl.clearCheque);
-router.get('/cheques/:id/bounce', requirePermission('fees.collect'), ctrl.bounceCheque);
+router.post('/cheques/:id/clear',
+  requirePermission('fees.collect'),
+  accountantValidators.clearChequeRules,
+  validate,
+  ctrl.clearCheque
+);
+router.post('/cheques/:id/bounce',
+  requirePermission('fees.collect'),
+  accountantValidators.bounceChequeRules,
+  validate,
+  ctrl.bounceCheque
+);
 
 router.get('/upi-requests', requirePermission('fees.view'), ctrl.getUpiRequests);
 router.post('/upi-requests/:id/confirm', requirePermission('fees.collect'), ctrl.confirmUpiRequest);
 router.post('/upi-requests/:id/reject', requirePermission('fees.collect'), ctrl.rejectUpiRequest);
 
-router.get('/profile', requirePermission('fees.view'), ctrl.getProfile);
-router.get('/profile/activity', requirePermission('fees.view'), ctrl.getProfileActivity);
-router.post('/profile/change-password', requirePermission('fees.view'), ctrl.changePassword);
+router.get('/profile', attachUserPermissions, ctrl.getProfile);
+router.get('/profile/activity', attachUserPermissions, ctrl.getProfileActivity);
+router.post(
+  '/profile/change-password',
+  [
+    body('current_password').notEmpty().withMessage('Current password is required'),
+    body('new_password').isLength({ min: 8 }).withMessage('New password must be at least 8 characters long'),
+  ],
+  validate,
+  ctrl.changePassword
+);
 
 module.exports = router;

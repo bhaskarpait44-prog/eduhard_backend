@@ -281,7 +281,7 @@ async function getTodayScheduleRows(teacherId, sessionId) {
   return { rows, isHoliday: false, holidayName: '' };
 }
 
-function decorateScheduleRows(rows) {
+function decorateScheduleRows(rows, scope = null) {
   const now = new Date();
   const currentMinutes = now.getHours() * 60 + now.getMinutes();
 
@@ -292,10 +292,20 @@ function decorateScheduleRows(rows) {
     const end = endHour * 60 + endMinute;
 
     let status = 'upcoming';
-    if (currentMinutes >= start && currentMinutes < end) status = 'current';
-    if (currentMinutes >= end) status = 'done';
+    let countdown_minutes = Math.max(0, start - currentMinutes);
+    if (currentMinutes >= start && currentMinutes < end) {
+      status = 'current';
+      countdown_minutes = Math.max(0, end - currentMinutes);
+    } else if (currentMinutes >= end) {
+      status = 'done';
+      countdown_minutes = null;
+    }
 
-    return { ...row, status };
+    const can_mark_attendance = scope?.classTeacherSections
+      ? scope.classTeacherSections.has(`${row.class_id}:${row.section_id}`)
+      : false;
+
+    return { ...row, status, countdown_minutes, can_mark_attendance };
   });
 }
 
@@ -360,93 +370,112 @@ function normalizeTeacherRemarkVisibility(visibility) {
 
 // getTeacherContext is now imported from utils/teacherAccessControl
 
-async function enrichAssignment(assignment, session) {
+async function getSectionStats(classId, sectionId, session) {
+  const sessionId = session?.id || 0;
   const [enrollments] = await sequelize.query(`
-    SELECT id AS enrollment_id FROM enrollments
-    WHERE session_id = :sessionId
-      AND status = 'active'
-      AND class_id = :classId
-      AND section_id = :sectionId;
+    SELECT e.id AS enrollment_id
+    FROM enrollments e
+    JOIN students s ON s.id = e.student_id
+    WHERE e.session_id = :sessionId
+      AND e.status = 'active'
+      AND e.class_id = :classId
+      AND e.section_id = :sectionId
+      AND s.is_deleted = false
+      AND s.is_active = true;
   `, {
-    replacements: {
-      sessionId: session?.id || 0,
-      classId: assignment.class_id,
-      sectionId: assignment.section_id,
-    },
+    replacements: { sessionId, classId, sectionId },
   });
 
-  const enrollmentIds = enrollments.map(e => e.enrollment_id);
+  const enrollmentIds = enrollments.map((e) => e.enrollment_id);
   let below75Count = 0;
   let attendanceRate = 0;
 
   if (enrollmentIds.length > 0) {
     const statsList = await getAttendanceStatsForEnrollments(enrollmentIds);
-    const below75 = statsList.filter(s => s.percentage < 75);
+    const below75 = statsList.filter((st) => st.percentage < 75);
     below75Count = below75.length;
-    const totalPercentage = statsList.reduce((sum, s) => sum + s.percentage, 0);
-    attendanceRate = parseFloat((totalPercentage / statsList.length).toFixed(2));
+    const totalPercentage = statsList.reduce((sum, st) => sum + st.percentage, 0);
+    attendanceRate = statsList.length > 0
+      ? parseFloat((totalPercentage / statsList.length).toFixed(2))
+      : 0;
   }
 
   const [[stats]] = await sequelize.query(`
     SELECT
       COUNT(a.id) FILTER (WHERE a.date = :today) AS attendance_rows_today
     FROM enrollments e
+    JOIN students s ON s.id = e.student_id
     LEFT JOIN attendance a
       ON a.enrollment_id = e.id
      AND a.date = :today
     WHERE e.session_id = :sessionId
       AND e.status = 'active'
       AND e.class_id = :classId
-      AND e.section_id = :sectionId;
+      AND e.section_id = :sectionId
+      AND s.is_deleted = false
+      AND s.is_active = true;
   `, {
-    replacements: {
-      today: TODAY(),
-      sessionId: session?.id || 0,
-      classId: assignment.class_id,
-      sectionId: assignment.section_id,
-    },
+    replacements: { today: TODAY(), sessionId, classId, sectionId },
   });
 
   const [[feeDefaulters]] = await sequelize.query(`
     SELECT COUNT(DISTINCT fi.enrollment_id) AS cnt
     FROM fee_invoices fi
     JOIN enrollments e ON e.id = fi.enrollment_id
+    JOIN students s ON s.id = e.student_id
     WHERE e.session_id = :sessionId
+      AND e.status = 'active'
       AND e.class_id = :classId
       AND e.section_id = :sectionId
-      AND fi.status IN ('pending', 'partial');
+      AND s.is_deleted = false
+      AND s.is_active = true
+      AND fi.status IN ('pending', 'partial')
+      AND (fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid) > 0;
   `, {
-    replacements: {
-      sessionId: session?.id || 0,
-      classId: assignment.class_id,
-      sectionId: assignment.section_id,
-    },
+    replacements: { sessionId, classId, sectionId },
   });
 
   const [[pendingRemarks]] = await sequelize.query(`
     SELECT COUNT(*) AS cnt
     FROM student_remarks sr
     JOIN enrollments e ON e.id = sr.enrollment_id
+    JOIN students s ON s.id = e.student_id
     WHERE e.session_id = :sessionId
+      AND e.status = 'active'
       AND e.class_id = :classId
       AND e.section_id = :sectionId
+      AND s.is_deleted = false
+      AND s.is_active = true
       AND sr.is_deleted = false;
   `, {
-    replacements: {
-      sessionId: session?.id || 0,
-      classId: assignment.class_id,
-      sectionId: assignment.section_id,
-    },
+    replacements: { sessionId, classId, sectionId },
   });
 
   return {
-    ...assignment,
     student_count: enrollmentIds.length,
     today_attendance_marked: Number(stats?.attendance_rows_today || 0) > 0,
     attendance_rate: attendanceRate,
     below_75_count: below75Count,
     fee_defaulters_count: Number(feeDefaulters?.cnt || 0),
     pending_remarks_count: Number(pendingRemarks?.cnt || 0),
+  };
+}
+
+async function enrichAssignment(assignment, session, sectionStatsCache = null) {
+  const key = `${assignment.class_id}:${assignment.section_id}`;
+  let sectionStats;
+  if (sectionStatsCache) {
+    if (!sectionStatsCache.has(key)) {
+      sectionStatsCache.set(key, getSectionStats(assignment.class_id, assignment.section_id, session));
+    }
+    sectionStats = await sectionStatsCache.get(key);
+  } else {
+    sectionStats = await getSectionStats(assignment.class_id, assignment.section_id, session);
+  }
+
+  return {
+    ...assignment,
+    ...sectionStats,
   };
 }
 
@@ -512,10 +541,13 @@ async function ensureHomeworkPendingRows(homeworkId, homework) {
       'pending',
       NOW()
     FROM enrollments e
+    JOIN students s ON s.id = e.student_id
     WHERE e.class_id = :classId
       AND e.section_id = :sectionId
       AND e.session_id = :sessionId
       AND e.status = 'active'
+      AND s.is_deleted = false
+      AND s.is_active = true
       AND NOT EXISTS (
         SELECT 1
         FROM homework_submissions hs
@@ -627,7 +659,7 @@ exports.dashboard = async (req, res, next) => {
     const sessionId = session?.id || 0;
 
     const { rows: scheduleRawRows, isHoliday: todayIsHoliday, holidayName: todayHolidayName } = await getTodayScheduleRows(teacherId, sessionId);
-    const schedule = decorateScheduleRows(scheduleRawRows);
+    const schedule = decorateScheduleRows(scheduleRawRows, scope);
     const recentActivity = await getRecentActivity(req);
     const pendingMarks = await getPendingMarkCount(scope, sessionId, teacherId);
 
@@ -756,9 +788,9 @@ exports.dashboard = async (req, res, next) => {
 
 exports.todaySchedule = async (req, res, next) => {
   try {
-    const { session } = await getTeacherContext(req);
+    const { session, scope } = await getTeacherContext(req);
     const { rows, isHoliday, holidayName } = await getTodayScheduleRows(req.user.id, session?.id);
-    const schedule = decorateScheduleRows(rows);
+    const schedule = decorateScheduleRows(rows, scope);
     res.ok({ schedule, is_holiday: isHoliday, holiday_name: holidayName }, `${schedule.length} period(s) found for today.`);
   } catch (err) { next(err); }
 };
@@ -870,10 +902,19 @@ exports.myClasses = async (req, res, next) => {
     const classTeacherAssignments = assignments.filter((assignment) => assignment.is_class_teacher);
     const subjectAssignments = assignments.filter((assignment) => !assignment.is_class_teacher);
 
-    const myClass = await Promise.all(classTeacherAssignments.map((a) => enrichAssignment(a, session)));
-    const subjectClasses = await Promise.all(subjectAssignments.map((a) => enrichAssignment(a, session)));
+    const sectionStatsCache = new Map();
+    const myClass = await Promise.all(
+      classTeacherAssignments.map((a) => enrichAssignment(a, session, sectionStatsCache))
+    );
+    const subjectClasses = await Promise.all(
+      subjectAssignments.map((a) => enrichAssignment(a, session, sectionStatsCache))
+    );
 
-    res.ok({ my_class: myClass, subject_classes: subjectClasses }, 'Teacher classes loaded.');
+    res.ok({
+      session: session ? { id: session.id, name: session.name } : null,
+      my_class: myClass,
+      subject_classes: subjectClasses,
+    }, 'Teacher classes loaded.');
   } catch (err) { next(err); }
 };
 
@@ -899,6 +940,8 @@ exports.myClassOverview = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
+        AND s.is_deleted = false
+        AND s.is_active = true
       ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number;
     `, {
       replacements: {
@@ -979,6 +1022,7 @@ exports.attendanceStatus = async (req, res, next) => {
       JOIN classes c ON c.id = ts.class_id
       JOIN sections sec ON sec.id = ts.section_id
       JOIN enrollments e ON e.class_id = ts.class_id AND e.section_id = ts.section_id AND e.session_id = :sessionId AND e.status = 'active'
+      JOIN students s ON s.id = e.student_id AND s.is_deleted = false AND s.is_active = true
       LEFT JOIN attendance a ON a.enrollment_id = e.id AND a.date = :today
       GROUP BY ts.class_id, ts.section_id, c.name, sec.name
       ORDER BY c.name, sec.name;
@@ -1042,6 +1086,8 @@ exports.attendanceStudents = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
+        AND s.is_deleted = false
+        AND s.is_active = true
       ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number, s.first_name;
     `, {
       replacements: {
@@ -1216,6 +1262,8 @@ exports.attendanceRegister = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
+        AND s.is_deleted = false
+        AND s.is_active = true
       GROUP BY e.id, e.roll_number, s.id, s.first_name, s.last_name
       ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number;
     `, {
@@ -1286,6 +1334,9 @@ exports.attendanceSummaryReport = async (req, res, next) => {
   try {
     const { class_id, section_id, from = TODAY(), to = TODAY() } = req.query;
     requireFields(req.query, ['class_id', 'section_id']);
+    if (String(from) > String(to)) {
+      return res.fail('From date cannot be after To date.', [], 422);
+    }
 
     const { session, scope } = await getTeacherContext(req);
     assertAccess(scope, Number(class_id), Number(section_id));
@@ -1303,7 +1354,9 @@ exports.attendanceSummaryReport = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
-      ORDER BY e.roll_number;
+        AND s.is_deleted = false
+        AND s.is_active = true
+      ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number;
     `, {
       replacements: {
         sessionId: session?.id || 0,
@@ -1339,6 +1392,9 @@ exports.attendanceBelowThresholdReport = async (req, res, next) => {
   try {
     const { class_id, section_id, from = TODAY(), to = TODAY(), threshold = 75 } = req.query;
     requireFields(req.query, ['class_id', 'section_id']);
+    if (String(from) > String(to)) {
+      return res.fail('From date cannot be after To date.', [], 422);
+    }
 
     const { session, scope } = await getTeacherContext(req);
     assertAccess(scope, Number(class_id), Number(section_id));
@@ -1356,7 +1412,9 @@ exports.attendanceBelowThresholdReport = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
-      ORDER BY e.roll_number;
+        AND s.is_deleted = false
+        AND s.is_active = true
+      ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number;
     `, {
       replacements: {
         sessionId: session?.id || 0,
@@ -1376,7 +1434,7 @@ exports.attendanceBelowThresholdReport = async (req, res, next) => {
         total_days: stats.workingDays,
         percentage: stats.percentage
       };
-    }).filter(s => s.percentage < Number(threshold));
+    }).filter(s => s.total_days > 0 && s.percentage < Number(threshold));
 
     mappedStudents.sort((a, b) => a.percentage - b.percentage);
 
@@ -1388,6 +1446,9 @@ exports.attendanceChronicAbsentees = async (req, res, next) => {
   try {
     const { class_id, section_id, from = TODAY(), to = TODAY() } = req.query;
     requireFields(req.query, ['class_id', 'section_id']);
+    if (String(from) > String(to)) {
+      return res.fail('From date cannot be after To date.', [], 422);
+    }
 
     const { session, scope } = await getTeacherContext(req);
     assertAccess(scope, Number(class_id), Number(section_id));
@@ -1410,6 +1471,8 @@ exports.attendanceChronicAbsentees = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
+        AND s.is_deleted = false
+        AND s.is_active = true
         AND a.status = 'absent'
         AND a.date BETWEEN :fromDate AND :toDate
       ORDER BY e.id, a.date;
@@ -2115,7 +2178,9 @@ exports.marksSummary = async (req, res, next) => {
 exports.studentList = async (req, res, next) => {
   try {
     const { session, assignments, scope } = await getTeacherContext(req);
-    if (scope.sectionIds.length === 0) return res.ok({ students: [] }, 'No accessible students.');
+    if (scope.sectionIds.length === 0) {
+      return res.ok({ students: [], available_subjects: [], class_teacher_sections: [] }, 'No accessible students.');
+    }
 
     const { class_id, section_id, subject_id } = req.query;
 
@@ -2134,12 +2199,21 @@ exports.studentList = async (req, res, next) => {
         sec.name AS section_name,
         sp.photo_path,
         latest_result.percentage AS last_result_percentage,
-        (
-          SELECT STRING_AGG(ss.subject_id::text, ',')
-          FROM student_subjects ss
-          WHERE ss.student_id = s.id
-            AND ss.session_id = e.session_id
-            AND ss.is_active = true
+        COALESCE(
+          (
+            SELECT STRING_AGG(ss.subject_id::text, ',')
+            FROM student_subjects ss
+            WHERE ss.student_id = s.id
+              AND ss.session_id = e.session_id
+              AND ss.is_active = true
+          ),
+          (
+            SELECT STRING_AGG(sub2.id::text, ',')
+            FROM subjects sub2
+            WHERE sub2.class_id = e.class_id
+              AND sub2.is_active = true
+              AND sub2.is_deleted = false
+          )
         ) AS subject_ids
       FROM enrollments e
       JOIN students s ON s.id = e.student_id
@@ -2156,17 +2230,34 @@ exports.studentList = async (req, res, next) => {
       WHERE e.session_id = :sessionId
         AND e.status = 'active'
         AND s.is_deleted = false
+        AND s.is_active = true
         AND e.section_id IN (:sectionIds)
         AND (:classId::int IS NULL OR e.class_id = :classId)
         AND (:sectionId::int IS NULL OR e.section_id = :sectionId)
-        AND (:subjectId::int IS NULL OR EXISTS (
-          SELECT 1 FROM student_subjects ss2
-          WHERE ss2.student_id = s.id
-            AND ss2.session_id = e.session_id
-            AND ss2.subject_id = :subjectId
-            AND ss2.is_active = true
+        AND (:subjectId::int IS NULL OR (
+          CASE
+            WHEN EXISTS (
+              SELECT 1 FROM student_subjects ss_chk
+              WHERE ss_chk.student_id = s.id
+                AND ss_chk.session_id = e.session_id
+                AND ss_chk.is_active = true
+            ) THEN EXISTS (
+              SELECT 1 FROM student_subjects ss2
+              WHERE ss2.student_id = s.id
+                AND ss2.session_id = e.session_id
+                AND ss2.subject_id = :subjectId
+                AND ss2.is_active = true
+            )
+            ELSE EXISTS (
+              SELECT 1 FROM subjects sub_chk
+              WHERE sub_chk.id = :subjectId
+                AND sub_chk.class_id = e.class_id
+                AND sub_chk.is_active = true
+                AND sub_chk.is_deleted = false
+            )
+          END
         ))
-      ORDER BY c.name, sec.name, COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer;
+      ORDER BY c.name, sec.name, COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, s.first_name;
     `, {
       replacements: {
         sessionId: session?.id || 0,
@@ -2181,14 +2272,34 @@ exports.studentList = async (req, res, next) => {
     const subjectsMap = new Map();
     assignments.forEach((a) => {
       if (a.subject_id) {
-        subjectsMap.set(a.subject_id, {
-          value: a.subject_id,
-          label: a.subject_name,
-          class_id: a.class_id,
-          section_id: a.section_id,
-        });
+        const secKey = `${a.class_id}:${a.section_id}`;
+        const existing = subjectsMap.get(a.subject_id);
+        if (!existing) {
+          subjectsMap.set(a.subject_id, {
+            value: a.subject_id,
+            label: a.subject_name,
+            subject_name: a.subject_name,
+            class_id: a.class_id,
+            class_name: a.class_name,
+            section_id: a.section_id,
+            section_keys: [secKey],
+          });
+        } else if (!existing.section_keys.includes(secKey)) {
+          existing.section_keys.push(secKey);
+        }
       }
     });
+
+    const subjectNameCounts = new Map();
+    subjectsMap.forEach((item) => {
+      subjectNameCounts.set(item.subject_name, (subjectNameCounts.get(item.subject_name) || 0) + 1);
+    });
+    const availableSubjects = [...subjectsMap.values()].map((item) => ({
+      ...item,
+      label: subjectNameCounts.get(item.subject_name) > 1 && item.class_name
+        ? `${item.subject_name} (${item.class_name})`
+        : item.subject_name,
+    }));
 
     const enrollmentIds = rows.map(r => r.enrollment_id);
     const statsList = await getAttendanceStatsForEnrollments(enrollmentIds);
@@ -2201,18 +2312,20 @@ exports.studentList = async (req, res, next) => {
         const val = await redis.get(key);
         is_online = val === '1';
       }
-      const stats = statsMap.get(row.enrollment_id) || { percentage: 0 };
+      const stats = statsMap.get(row.enrollment_id) || { percentage: 0, workingDays: 0 };
+      const workingDays = Number(stats.workingDays || 0);
       return {
         ...row,
+        working_days: workingDays,
         attendance_percentage: stats.percentage,
-        attendance_status: stats.percentage < 75 ? 'warning' : 'good',
+        attendance_status: workingDays > 0 && stats.percentage < 75 ? 'warning' : 'good',
         is_online,
       };
     }));
 
     res.ok({
       students: formattedStudents,
-      available_subjects: [...subjectsMap.values()],
+      available_subjects: availableSubjects,
       class_teacher_sections: Array.from(classTeacherSections),
     }, `${formattedStudents.length} student(s) loaded.`);
   } catch (err) { next(err); }
@@ -2443,6 +2556,9 @@ exports.createRemark = async (req, res, next) => {
 
     const { scope } = await getTeacherContext(req);
     const { student } = await getAccessibleStudent(scope, req.user.school_id, Number(student_id));
+    const resolvedCreatedAt = !date || String(date).slice(0, 10) === TODAY()
+      ? new Date()
+      : new Date(`${String(date).slice(0, 10)}T12:00:00Z`);
 
     const [[remark]] = await sequelize.query(`
       INSERT INTO student_remarks (
@@ -2462,7 +2578,7 @@ exports.createRemark = async (req, res, next) => {
         remarkType: remark_type,
         remarkText: remark_text,
         visibility: normalizedVisibility,
-        createdAt: new Date(`${date}T00:00:00Z`),
+        createdAt: resolvedCreatedAt,
       },
     });
 
@@ -2561,7 +2677,10 @@ exports.timetable = async (req, res, next) => {
       ORDER BY ts.day_of_week, ts.period_number;
     `, { replacements: { teacherId: req.user.id, sessionId: session?.id || 0 } });
 
-    res.ok({ timetable: rows }, `${rows.length} timetable slot(s) found.`);
+    res.ok({
+      session: session ? { id: session.id, name: session.name } : null,
+      timetable: rows,
+    }, `${rows.length} timetable slot(s) found.`);
   } catch (err) { next(err); }
 };
 
@@ -2943,85 +3062,94 @@ exports.timetableToday = async (req, res, next) => {
   return exports.todaySchedule(req, res, next);
 };
 
+async function fetchTeacherExamDutyRows(teacherId, sessionId, scope) {
+  const classTeacherPairs = [...scope.classTeacherSections];
+  const hasClassTeacherRole = classTeacherPairs.length > 0;
+
+  const tupleClause = hasClassTeacherRole
+    ? classTeacherPairs.map((_, index) => `(:classId${index}, :sectionId${index})`).join(', ')
+    : '(NULL, NULL)';
+
+  const replacements = {
+    sessionId,
+    teacherId,
+    ...Object.fromEntries(
+      classTeacherPairs.flatMap((key, index) => {
+        const [classId, sectionId] = key.split(':');
+        return [[`classId${index}`, Number(classId)], [`sectionId${index}`, Number(sectionId)]];
+      })
+    ),
+  };
+
+  const [rows] = await sequelize.query(`
+    SELECT
+      ex.id AS exam_id,
+      ex.name AS exam_name,
+      ex.exam_type,
+      ex.start_date AS exam_start_date,
+      ex.end_date AS exam_end_date,
+      ex.status AS exam_status,
+      es.id AS exam_subject_id,
+      es.exam_date,
+      es.start_time,
+      es.end_time,
+      sub.name AS subject_name,
+      sub.code AS subject_code,
+      c.name AS class_name,
+      STRING_AGG(DISTINCT sec.name, ', ' ORDER BY sec.name) AS section_name,
+      CASE
+        WHEN es.invigilator_teacher_id = :teacherId THEN 'invigilator'
+        WHEN BOOL_OR(ta.id IS NOT NULL) THEN 'subject_teacher'
+        WHEN BOOL_OR((ex.class_id, sec.id) IN (${tupleClause})) THEN 'class_teacher'
+        ELSE 'none'
+      END AS duty_type
+    FROM exams ex
+    JOIN exam_subjects es ON es.exam_id = ex.id
+    JOIN subjects sub ON sub.id = es.subject_id
+    JOIN classes c ON c.id = ex.class_id
+    JOIN sections sec ON sec.class_id = ex.class_id
+    LEFT JOIN teacher_assignments ta
+      ON ta.session_id = ex.session_id
+     AND ta.class_id = ex.class_id
+     AND ta.section_id = sec.id
+     AND ta.subject_id = es.subject_id
+     AND ta.teacher_id = :teacherId
+     AND ta.is_active = true
+    WHERE (:sessionId::int IS NULL OR ex.session_id = :sessionId)
+      AND ex.status IN ('published', 'upcoming', 'ongoing', 'completed')
+      AND COALESCE((ex.publish_controls->>'results_published')::boolean, false) = false
+      AND (
+        es.invigilator_teacher_id = :teacherId
+        OR ta.id IS NOT NULL
+        OR (ex.class_id, sec.id) IN (${tupleClause})
+      )
+    GROUP BY
+      ex.id, ex.name, ex.exam_type, ex.start_date, ex.end_date, ex.status,
+      es.id, es.exam_date, es.start_time, es.end_time, es.invigilator_teacher_id,
+      sub.name, sub.code, c.name
+    ORDER BY es.exam_date ASC, es.start_time ASC;
+  `, { replacements });
+
+  return rows;
+}
+
 exports.currentPeriod = async (req, res, next) => {
   try {
-    const { session } = await getTeacherContext(req);
-    const { rows } = await getTodayScheduleRows(req.user.id, session?.id);
-    const schedule = decorateScheduleRows(rows);
+    const { session, scope } = await getTeacherContext(req);
+    const { rows, isHoliday, holidayName } = await getTodayScheduleRows(req.user.id, session?.id);
+    const schedule = decorateScheduleRows(rows, scope);
     const current = schedule.find((row) => row.status === 'current') || null;
-    res.ok({ current_period: current }, current ? 'Current period found.' : 'No active period right now.');
+    res.ok(
+      { current_period: current, is_holiday: isHoliday, holiday_name: holidayName },
+      current ? 'Current period found.' : 'No active period right now.'
+    );
   } catch (err) { next(err); }
 };
 
 exports.examTimetable = async (req, res, next) => {
   try {
     const { session, scope } = await getTeacherContext(req);
-    const teacherId = req.user.id;
-    const sessionId = session?.id || 0;
-
-    const classTeacherPairs = [...scope.classTeacherSections];
-    const hasClassTeacherRole = classTeacherPairs.length > 0;
-
-    const tupleClause = hasClassTeacherRole
-      ? classTeacherPairs.map((_, index) => `(:classId${index}, :sectionId${index})`).join(', ')
-      : '(NULL, NULL)';
-
-    const replacements = {
-      sessionId,
-      teacherId,
-      ...Object.fromEntries(
-        classTeacherPairs.flatMap((key, index) => {
-          const [classId, sectionId] = key.split(':');
-          return [[`classId${index}`, Number(classId)], [`sectionId${index}`, Number(sectionId)]];
-        })
-      ),
-    };
-
-    const [rows] = await sequelize.query(`
-      SELECT
-        ex.id AS exam_id,
-        ex.name AS exam_name,
-        ex.exam_type,
-        ex.start_date AS exam_start_date,
-        ex.end_date AS exam_end_date,
-        ex.status AS exam_status,
-        es.id AS exam_subject_id,
-        es.exam_date,
-        es.start_time,
-        es.end_time,
-        sub.name AS subject_name,
-        sub.code AS subject_code,
-        c.name AS class_name,
-        sec.name AS section_name,
-        CASE
-          WHEN es.invigilator_teacher_id = :teacherId THEN 'invigilator'
-          WHEN ta.id IS NOT NULL THEN 'subject_teacher'
-          WHEN (ex.class_id, sec.id) IN (${tupleClause}) THEN 'class_teacher'
-          ELSE 'none'
-        END AS duty_type
-      FROM exams ex
-      JOIN exam_subjects es ON es.exam_id = ex.id
-      JOIN subjects sub ON sub.id = es.subject_id
-      JOIN classes c ON c.id = ex.class_id
-      JOIN sections sec ON sec.class_id = ex.class_id
-      LEFT JOIN teacher_assignments ta
-        ON ta.session_id = ex.session_id
-       AND ta.class_id = ex.class_id
-       AND ta.section_id = sec.id
-       AND ta.subject_id = es.subject_id
-       AND ta.teacher_id = :teacherId
-       AND ta.is_active = true
-      WHERE (:sessionId::int IS NULL OR ex.session_id = :sessionId)
-        AND ex.status IN ('published', 'upcoming', 'ongoing', 'completed')
-        AND COALESCE((ex.publish_controls->>'results_published')::boolean, false) = false
-        AND (
-          es.invigilator_teacher_id = :teacherId 
-          OR ta.id IS NOT NULL
-          OR (ex.class_id, sec.id) IN (${tupleClause})
-        )
-      ORDER BY es.exam_date ASC, es.start_time ASC;
-    `, { replacements });
-
+    const rows = await fetchTeacherExamDutyRows(req.user.id, session?.id || 0, scope);
     res.ok({ timetable: rows }, `${rows.length} exam duty/assignment(s) found.`);
   } catch (err) { next(err); }
 };
@@ -3030,70 +3158,7 @@ exports.examTimetablePdf = async (req, res, next) => {
   try {
     const { session, scope } = await getTeacherContext(req);
     const teacherId = req.user.id;
-    const sessionId = session?.id || 0;
-
-    const classTeacherPairs = [...scope.classTeacherSections];
-    const hasClassTeacherRole = classTeacherPairs.length > 0;
-
-    const tupleClause = hasClassTeacherRole
-      ? classTeacherPairs.map((_, index) => `(:classId${index}, :sectionId${index})`).join(', ')
-      : '(NULL, NULL)';
-
-    const replacements = {
-      sessionId,
-      teacherId,
-      ...Object.fromEntries(
-        classTeacherPairs.flatMap((key, index) => {
-          const [classId, sectionId] = key.split(':');
-          return [[`classId${index}`, Number(classId)], [`sectionId${index}`, Number(sectionId)]];
-        })
-      ),
-    };
-
-    const [rows] = await sequelize.query(`
-      SELECT
-        ex.id AS exam_id,
-        ex.name AS exam_name,
-        ex.exam_type,
-        ex.start_date AS exam_start_date,
-        ex.end_date AS exam_end_date,
-        ex.status AS exam_status,
-        es.id AS exam_subject_id,
-        es.exam_date,
-        es.start_time,
-        es.end_time,
-        sub.name AS subject_name,
-        sub.code AS subject_code,
-        c.name AS class_name,
-        sec.name AS section_name,
-        CASE
-          WHEN es.invigilator_teacher_id = :teacherId THEN 'invigilator'
-          WHEN ta.id IS NOT NULL THEN 'subject_teacher'
-          WHEN (ex.class_id, sec.id) IN (${tupleClause}) THEN 'class_teacher'
-          ELSE 'none'
-        END AS duty_type
-      FROM exams ex
-      JOIN exam_subjects es ON es.exam_id = ex.id
-      JOIN subjects sub ON sub.id = es.subject_id
-      JOIN classes c ON c.id = ex.class_id
-      JOIN sections sec ON sec.class_id = ex.class_id
-      LEFT JOIN teacher_assignments ta
-        ON ta.session_id = ex.session_id
-       AND ta.class_id = ex.class_id
-       AND ta.section_id = sec.id
-       AND ta.subject_id = es.subject_id
-       AND ta.teacher_id = :teacherId
-       AND ta.is_active = true
-      WHERE (:sessionId::int IS NULL OR ex.session_id = :sessionId)
-        AND ex.status IN ('published', 'upcoming', 'ongoing', 'completed')
-        AND COALESCE((ex.publish_controls->>'results_published')::boolean, false) = false
-        AND (
-          es.invigilator_teacher_id = :teacherId 
-          OR ta.id IS NOT NULL
-          OR (ex.class_id, sec.id) IN (${tupleClause})
-        )
-      ORDER BY es.exam_date ASC, es.start_time ASC;
-    `, { replacements });
+    const rows = await fetchTeacherExamDutyRows(teacherId, session?.id || 0, scope);
 
     const [[teacher]] = await sequelize.query(
       `SELECT first_name, last_name, email, department, designation, employee_id FROM teachers WHERE id = :id LIMIT 1;`,
@@ -3384,11 +3449,17 @@ exports.homeworkList = async (req, res, next) => {
       JOIN classes c ON c.id = h.class_id
       JOIN sections sec ON sec.id = h.section_id
       JOIN subjects sub ON sub.id = h.subject_id
-      JOIN enrollments e
+      LEFT JOIN enrollments e
         ON e.class_id = h.class_id
        AND e.section_id = h.section_id
        AND e.session_id = h.session_id
        AND e.status = 'active'
+       AND EXISTS (
+         SELECT 1 FROM students s
+         WHERE s.id = e.student_id
+           AND s.is_deleted = false
+           AND s.is_active = true
+       )
       LEFT JOIN homework_submissions hs
         ON hs.homework_id = h.id
        AND hs.enrollment_id = e.id
@@ -3401,10 +3472,10 @@ exports.homeworkList = async (req, res, next) => {
       const pendingCount = Number(row.pending_count || 0);
       const submittedCount = Number(row.submitted_count || 0);
       const studentCount = Number(row.student_count || 0);
-      const isOverdue = String(row.due_date) < TODAY() && pendingCount > 0;
+      const isOverdue = String(row.due_date).slice(0, 10) < TODAY() && pendingCount > 0;
       const workflowStatus = row.status === 'cancelled'
         ? 'cancelled'
-        : pendingCount === 0 || studentCount === submittedCount
+        : row.status === 'completed' || (studentCount > 0 && (pendingCount === 0 || studentCount === submittedCount))
           ? 'completed'
           : isOverdue
             ? 'overdue'
@@ -3583,7 +3654,9 @@ exports.homeworkSubmissions = async (req, res, next) => {
         AND e.section_id = :sectionId
         AND e.session_id = :sessionId
         AND e.status = 'active'
-      ORDER BY e.roll_number ASC, s.first_name ASC, s.last_name ASC;
+        AND s.is_deleted = false
+        AND s.is_active = true
+      ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number ASC, s.first_name ASC, s.last_name ASC;
     `, {
       replacements: {
         id,
@@ -3662,8 +3735,8 @@ exports.submitHomeworkForStudent = async (req, res, next) => {
 
     const homework = await getOwnedHomeworkForTeacher(id, req.user.id);
     if (!homework) return res.fail('Homework not found.', [], 404);
-    if (homework.submission_type !== 'written') {
-      return res.fail('Teacher submission is only available for physical homework.', [], 422);
+    if (!['written', 'both'].includes(homework.submission_type)) {
+      return res.fail('Teacher submission is only available for written or hybrid homework.', [], 422);
     }
 
     const [[submission]] = await sequelize.query(`
@@ -3694,7 +3767,7 @@ exports.submitHomeworkForStudent = async (req, res, next) => {
         submissionId: submission_id,
         homeworkId: id,
         teacherNote: teacher_note,
-        dueDate: String(homework.due_date),
+        dueDate: String(homework.due_date).slice(0, 10),
         today: TODAY(),
       },
     });

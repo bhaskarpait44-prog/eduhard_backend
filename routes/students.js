@@ -7,7 +7,7 @@ const { authenticate, requireAdmin, requireAdminOrTeacher, requireRole } = requi
 
 router.use(authenticate);
 
-const { requirePermission } = require('../middlewares/checkPermission');
+const { requirePermission, requireRolePermission, requireAnyPermission } = require('../middlewares/checkPermission');
 const ctrl     = require('../controllers/studentController');
 const { cache } = require('../middlewares/cache');
 const multer   = require('multer');
@@ -82,9 +82,9 @@ router.post('/',                  requirePermission('students.create'), upload.f
   // body('profile.email').isEmail().withMessage('A valid student email is required'), // Disabled because it might be in JSON string in FormData
 ], validate, ctrl.admit);
 
-router.get('/',                   requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), cache(300), ctrl.list);
+router.get('/',                   requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), requireRolePermission('receptionist', 'students.view'), cache(300), ctrl.list);
 
-router.get('/:id',                requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), cache(600), [
+router.get('/:id',                requireRole('admin', 'teacher', 'receptionist', 'librarian', 'accountant'), requireRolePermission('receptionist', 'students.view'), cache(600), [
   param('id').isInt(),
 ], validate, ctrl.getById);
 
@@ -152,16 +152,20 @@ router.get('/:id/admission-form', requireRole('admin', 'teacher', 'receptionist'
   param('id').isInt(),
 ], validate, ctrl.downloadAdmissionForm);
 
-// ── Documents ─────────────────────────────────────────────────────────────
+// ── Photo & Documents ─────────────────────────────────────────────────────
+router.post('/:id/photo',         requireAnyPermission(['students.create', 'students.edit']), upload.single('photo'), [
+  param('id').isInt(),
+], validate, ctrl.uploadPhoto);
+
 router.get('/:id/documents',      requireRole('admin', 'teacher', 'receptionist', 'librarian'), [
   param('id').isInt(),
 ], validate, ctrl.getDocuments);
 
-router.post('/:id/documents',     requireAdmin, upload.single('document'), [
+router.post('/:id/documents',     requireAnyPermission(['students.create', 'students.edit']), upload.single('document'), [
   param('id').isInt(),
 ], validate, ctrl.uploadDocument);
 
-router.delete('/:id/documents/:docId', requireAdmin, [
+router.delete('/:id/documents/:docId', requireAnyPermission(['students.create', 'students.edit']), [
   param('id').isInt(),
   param('docId').isInt(),
 ], validate, ctrl.deleteDocument);

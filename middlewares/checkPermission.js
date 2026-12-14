@@ -189,6 +189,17 @@ function requireAnyPermission(permissions = []) {
 }
 
 /**
+ * requireRolePermission(targetRole, permission)
+ * Enforces `permission` specifically when `req.user.role === targetRole`.
+ */
+function requireRolePermission(targetRole, permission) {
+  return (req, res, next) => {
+    if (!req.user || req.user.role !== targetRole) return next();
+    return requirePermission(permission)(req, res, next);
+  };
+}
+
+/**
  * attachUserPermissions
  *
  * Middleware that loads and attaches user permissions to req.userPermissions.
@@ -217,6 +228,7 @@ async function attachUserPermissions(req, res, next) {
 module.exports = {
   requirePermission,
   requireAnyPermission,
+  requireRolePermission,
   attachUserPermissions,
   clearPermissionCache,
   loadUserPermissions,

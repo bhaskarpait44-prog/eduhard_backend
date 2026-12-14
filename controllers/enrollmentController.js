@@ -3,7 +3,10 @@
 const sequelize = require('../config/database');
 const { invalidateCache } = require('../middlewares/cache');
 const { writeAuditLog } = require('../utils/writeAuditLog');
+const profileVersioning = require('../utils/profileVersioning');
+const { StudentProfile } = require('../models');
 const { acquireLockWithRetry, releaseLock } = require('../utils/lock');
+const { syncInvoicesForEnrollment } = require('../utils/feeManager');
 
 async function getSessionMeta(sessionId, schoolId) {
   const [[session]] = await sequelize.query(`
@@ -196,6 +199,44 @@ exports.enroll = async (req, res, next) => {
         RETURNING id, student_id, session_id, class_id, section_id, stream, roll_number, joining_type, status;
       `, { replacements: { student_id, session_id, class_id, section_id, stream: normalizedStream, roll_number: finalRollNumber, joined_date, joining_type }, transaction: t });
 
+      // Sync enrollment logistics fields to current student profile if edited during partial retry
+      const { medium, is_hostel, distance_km, prev_attendance_days } = req.body;
+      const incomingLogistics = {};
+      if (medium !== undefined && medium !== '') incomingLogistics.medium = medium;
+      if (is_hostel !== undefined) incomingLogistics.is_hostel = Boolean(is_hostel);
+      if (distance_km !== undefined && distance_km !== '' && distance_km !== null) incomingLogistics.distance_km = Number(distance_km);
+      if (prev_attendance_days !== undefined && prev_attendance_days !== '' && prev_attendance_days !== null) incomingLogistics.prev_attendance_days = parseInt(prev_attendance_days, 10);
+
+      if (Object.keys(incomingLogistics).length > 0) {
+        const currentProfile = await StudentProfile.findOne({
+          where: { student_id, is_current: true },
+          transaction: t,
+        });
+        if (currentProfile) {
+          const changedFields = {};
+          for (const [k, v] of Object.entries(incomingLogistics)) {
+            const prevVal = currentProfile[k];
+            const same = k === 'is_hostel'
+              ? Boolean(prevVal) === Boolean(v)
+              : String(prevVal ?? '') === String(v ?? '');
+            if (!same) changedFields[k] = v;
+          }
+          if (Object.keys(changedFields).length > 0) {
+            await profileVersioning.update({
+              studentId: student_id,
+              newData: changedFields,
+              changedBy: req.user.id,
+              changeReason: 'Updated enrollment logistics during admission',
+              ipAddress: req.ip,
+              deviceInfo: req.headers['user-agent'],
+              transaction: t,
+            });
+          }
+        }
+      }
+
+      await syncInvoicesForEnrollment(newEnrollment.id, { transaction: t });
+
       return newEnrollment;
     });
 
@@ -211,6 +252,8 @@ exports.enroll = async (req, res, next) => {
 
     invalidateCache(req.user.school_id, '/api/enrollments*');
     invalidateCache(req.user.school_id, '/api/students*');
+    invalidateCache(req.user.school_id, '/api/fees*');
+    invalidateCache(req.user.school_id, '/api/accountant*');
     invalidateCache(req.user.school_id, '/api/dashboard*');
     res.ok(enrollment, 'Student enrolled successfully.', 201);
   } catch (err) {
@@ -359,6 +402,8 @@ exports.promote = async (req, res, next) => {
           transaction: t,
         });
 
+        await syncInvoicesForEnrollment(newEnrollment.id, { transaction: t });
+
         promoted.push({ student_id: en.student_id, new_enrollment_id: newEnrollment.id });
 
         // Audit the promotion
@@ -386,6 +431,8 @@ exports.promote = async (req, res, next) => {
     // FIX #2: Invalidate cache BEFORE sending response to avoid dead-code after res.ok()
     invalidateCache(req.user.school_id, '/api/enrollments*');
     invalidateCache(req.user.school_id, '/api/students*');
+    invalidateCache(req.user.school_id, '/api/fees*');
+    invalidateCache(req.user.school_id, '/api/accountant*');
     invalidateCache(req.user.school_id, '/api/dashboard*');
     res.ok({ promoted_count: promoted.length, students: promoted }, `${promoted.length} student(s) promoted.`);
   } catch (err) {
@@ -799,6 +846,8 @@ exports.processPromotions = async (req, res, next) => {
             transaction: t,
           });
 
+          await syncInvoicesForEnrollment(createdEnrollment.id, { transaction: t });
+
           processed.push({
             enrollment_id: enrollment.id,
             student_id: enrollment.student_id,
@@ -821,6 +870,8 @@ exports.processPromotions = async (req, res, next) => {
     // FIX #2: Cache invalidation was dead code after return — moved before res.ok()
     invalidateCache(req.user.school_id, '/api/enrollments*');
     invalidateCache(req.user.school_id, '/api/students*');
+    invalidateCache(req.user.school_id, '/api/fees*');
+    invalidateCache(req.user.school_id, '/api/accountant*');
     invalidateCache(req.user.school_id, '/api/dashboard*');
     return res.ok({
       processed_count: processed.length,

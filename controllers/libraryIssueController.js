@@ -1,6 +1,12 @@
 'use strict';
 
 const sequelize = require('../config/database');
+const {
+  resolveCallerBorrower,
+  releaseHeldCopyOrPromoteNext,
+  expireOverdueReservations,
+  recordLibraryAudit,
+} = require('../utils/libraryReservationHelper');
 
 const getSettings = async (schoolId) => {
   const [[settings]] = await sequelize.query(`
@@ -23,18 +29,33 @@ exports.issueBook = async (req, res, next) => {
     const schoolId = req.user.school_id;
     const { book_id, borrower_type, borrower_id, due_date } = req.body;
 
+    await expireOverdueReservations(schoolId, t);
+
     const settings = await getSettings(schoolId);
 
-    // 1. Check book availability
+    // 1. Check book and any active reservation held by this borrower
     const [[book]] = await sequelize.query(`
       SELECT * FROM library_books WHERE id = :book_id AND school_id = :schoolId AND is_deleted = false
+      FOR UPDATE
     `, { replacements: { book_id, schoolId }, transaction: t });
 
     if (!book) {
       await t.rollback();
       return res.fail('Book not found.', [], 404);
     }
-    if (book.available_copies <= 0) {
+
+    const [[reservation]] = await sequelize.query(`
+      SELECT id, status FROM library_reservations
+      WHERE school_id = :schoolId AND book_id = :book_id
+        AND borrower_id = :borrower_id AND borrower_type = :borrower_type
+        AND status IN ('pending', 'ready')
+      LIMIT 1
+      FOR UPDATE
+    `, { replacements: { schoolId, book_id, borrower_id, borrower_type }, transaction: t });
+
+    const usesHeldCopy = reservation?.status === 'ready';
+
+    if (!usesHeldCopy && book.available_copies <= 0) {
       await t.rollback();
       return res.fail('No copies available for this book.', [], 400);
     }
@@ -81,18 +102,14 @@ exports.issueBook = async (req, res, next) => {
       transaction: t
     });
 
-    await sequelize.query(`
-      UPDATE library_books SET available_copies = available_copies - 1, updated_at = NOW()
-      WHERE id = :book_id
-    `, { replacements: { book_id }, transaction: t });
+    if (!usesHeldCopy) {
+      await sequelize.query(`
+        UPDATE library_books SET available_copies = available_copies - 1, updated_at = NOW()
+        WHERE id = :book_id
+      `, { replacements: { book_id }, transaction: t });
+    }
 
     // Handle Reservations: If this borrower had a reservation, mark it as completed
-    const [[reservation]] = await sequelize.query(`
-      SELECT id FROM library_reservations 
-      WHERE book_id = :book_id AND borrower_id = :borrower_id AND borrower_type = :borrower_type AND status IN ('pending', 'ready')
-      LIMIT 1
-    `, { replacements: { book_id, borrower_id, borrower_type }, transaction: t });
-
     if (reservation) {
       await sequelize.query(`
         UPDATE library_reservations SET
@@ -101,6 +118,17 @@ exports.issueBook = async (req, res, next) => {
         WHERE id = :reservationId
       `, { replacements: { reservationId: reservation.id }, transaction: t });
     }
+
+    await recordLibraryAudit(req, {
+      tableName: 'library_issues',
+      recordId: issue[0].id,
+      changes: {
+        field: 'status',
+        oldValue: null,
+        newValue: `issued (${borrower_type} #${borrower_id}, book #${book_id})`,
+      },
+      reason: `Issued library book "${book.title}"`,
+    }, t);
 
     await t.commit();
     res.ok(issue[0], 'Book issued successfully.', 201);
@@ -157,46 +185,24 @@ exports.returnBook = async (req, res, next) => {
       transaction: t
     });
 
-    await sequelize.query(`
-      UPDATE library_books SET available_copies = available_copies + 1, updated_at = NOW()
-      WHERE id = :bookId;
-    `, { replacements: { bookId: issue.book_id }, transaction: t });
+    const { promoted } = await releaseHeldCopyOrPromoteNext({
+      bookId: issue.book_id,
+      schoolId,
+      transaction: t,
+    });
 
-    // Handle Reservations: Check if anyone is waiting for this book
-    const [[nextReservation]] = await sequelize.query(`
-      SELECT id, borrower_id, borrower_type FROM library_reservations
-      WHERE book_id = :bookId AND school_id = :schoolId AND status = 'pending'
-      ORDER BY reservation_date ASC
-      LIMIT 1;
-    `, { replacements: { bookId: issue.book_id, schoolId }, transaction: t });
-
-    if (nextReservation) {
-      const expiresAt = new Date();
-      expiresAt.setDate(expiresAt.getDate() + 2); // 2 days to pick up
-
-      await sequelize.query(`
-        UPDATE library_reservations SET
-          status = 'ready',
-          expires_at = :expiresAt,
-          updated_at = NOW()
-        WHERE id = :reservationId;
-      `, { 
-        replacements: { 
-          reservationId: nextReservation.id,
-          expiresAt
-        },
-        transaction: t
-      });
-
-      // Keep availability reduced as it's now "held" for this user
-      await sequelize.query(`
-        UPDATE library_books SET available_copies = available_copies - 1, updated_at = NOW()
-        WHERE id = :bookId;
-      `, { replacements: { bookId: issue.book_id }, transaction: t });
-    }
+    await recordLibraryAudit(req, {
+      tableName: 'library_issues',
+      recordId: issue.id,
+      changes: [
+        { field: 'status', oldValue: issue.status, newValue: 'returned' },
+        ...(fineAmount > 0 ? [{ field: 'fine_amount', oldValue: 0, newValue: fineAmount }] : []),
+      ],
+      reason: `Returned library book (issue #${issue.id})`,
+    }, t);
 
     await t.commit();
-    res.ok(updatedIssue[0], 'Book returned successfully.' + (nextReservation ? ' Next reservation marked as ready.' : ''));
+    res.ok(updatedIssue[0], 'Book returned successfully.' + (promoted ? ' Next reservation marked as ready.' : ''));
   } catch (err) {
     await t.rollback();
     next(err);
@@ -274,32 +280,41 @@ exports.getIssues = async (req, res, next) => {
 exports.getMyIssues = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
-    const userId = req.user.id;
-    const role = req.user.role;
-
-    let borrowerId = userId;
-    let borrowerType = 'staff';
-
-    if (role === 'student') {
-      const [[student]] = await sequelize.query(`
-        SELECT s.id FROM students s
-        WHERE s.user_id = :userId AND s.school_id = :schoolId
-      `, { replacements: { userId, schoolId } });
-      
-      if (!student) return res.fail('Student record not found', [], 404);
-      borrowerId = student.id;
-      borrowerType = 'student';
-    } else if (role === 'teacher') {
-      borrowerType = 'teacher';
+    const caller = resolveCallerBorrower(req.user);
+    if (caller.error) {
+      return res.fail(caller.error, [], 403);
     }
 
     const [issues] = await sequelize.query(`
-      SELECT li.*, lb.title AS book_title, lb.author AS book_author
+      SELECT
+        li.id,
+        li.school_id,
+        li.book_id,
+        li.borrower_type,
+        li.borrower_id,
+        li.issue_date,
+        li.due_date,
+        li.return_date,
+        CASE
+          WHEN li.status = 'issued' AND li.due_date < CURRENT_DATE THEN 'overdue'
+          ELSE li.status::text
+        END AS status,
+        li.fine_amount::float AS fine_amount,
+        li.fine_status,
+        li.fine_remarks,
+        li.created_at,
+        li.updated_at,
+        lb.title AS book_title,
+        lb.author AS book_author,
+        lb.isbn AS book_isbn,
+        lb.category AS book_category
       FROM library_issues li
-      JOIN library_books lb ON lb.id = li.book_id
-      WHERE li.school_id = :schoolId AND li.borrower_id = :borrowerId AND li.borrower_type = :borrowerType
-      ORDER BY li.issue_date DESC
-    `, { replacements: { schoolId, borrowerId, borrowerType } });
+      JOIN library_books lb ON lb.id = li.book_id AND lb.school_id = li.school_id
+      WHERE li.school_id = :schoolId
+        AND li.borrower_id = :borrowerId
+        AND li.borrower_type = :borrowerType
+      ORDER BY li.issue_date DESC, li.id DESC
+    `, { replacements: { schoolId, borrowerId: caller.borrowerId, borrowerType: caller.borrowerType } });
 
     res.ok(issues);
   } catch (err) { next(err); }

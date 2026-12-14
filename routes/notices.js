@@ -2,6 +2,7 @@
 
 const router = require('express').Router();
 const { authenticate, requireRole } = require('../middlewares/auth');
+const { requirePermission } = require('../middlewares/checkPermission');
 const ctrl = require('../controllers/noticeController');
 const { param, body, query } = require('express-validator');
 const validate = require('../middlewares/validate');
@@ -100,15 +101,15 @@ router.delete('/teacher/:id', requireRole('teacher'), [
 // ── Accountant ───────────────────────────────────────────────────────────────
 router.get('/accountant', requireRole('admin', 'accountant'), ctrl.listAccountantNotices);
 router.get('/accountant-portal', requireRole('admin', 'accountant'), ctrl.listAccountantPortalNotices);
-router.post('/accountant-portal/:id/read', requireRole('admin', 'accountant'), [param('id').isInt()], validate, ctrl.markTeacherRead);
+router.post('/accountant-portal/:id/read', requireRole('admin', 'accountant'), [param('id').isInt()], validate, ctrl.markUserNoticeRead);
 
 // ── Receptionist ─────────────────────────────────────────────────────────────
-router.get('/receptionist', requireRole('receptionist', 'admin'), ctrl.listReceptionistNotices);
-router.post('/receptionist/:id/read', requireRole('receptionist', 'admin'), [param('id').isInt()], validate, ctrl.markTeacherRead);
+router.get('/receptionist', requireRole('receptionist', 'admin'), requirePermission('notices.view'), ctrl.listReceptionistNotices);
+router.post('/receptionist/:id/read', requireRole('receptionist', 'admin'), requirePermission('notices.view'), [param('id').isInt()], validate, ctrl.markUserNoticeRead);
 
 // ── Librarian ────────────────────────────────────────────────────────────────
 router.get('/librarian', requireRole('librarian', 'admin'), ctrl.listLibrarianNotices);
-router.post('/librarian/:id/read', requireRole('librarian', 'admin'), [param('id').isInt()], validate, ctrl.markTeacherRead);
+router.post('/librarian/:id/read', requireRole('librarian', 'admin'), [param('id').isInt()], validate, ctrl.markUserNoticeRead);
 
 // ── Staff ────────────────────────────────────────────────────────────────────
 router.get('/staff', requireRole('staff', 'admin'), ctrl.listStaffNotices);
@@ -116,7 +117,7 @@ router.post('/staff/:id/read', requireRole('staff', 'admin'), [param('id').isInt
 
 
 router.post('/accountant', requireRole('admin', 'accountant'), upload.single('attachment'), [
-  body('title').notEmpty().withMessage('Title is required'),
+  body('title').trim().notEmpty().withMessage('Title is required'),
   body().custom((val, { req }) => {
     if (!req.body.body && !req.body.content) {
       throw new Error('Notice body or content is required');
@@ -124,12 +125,24 @@ router.post('/accountant', requireRole('admin', 'accountant'), upload.single('at
     return true;
   }),
   body('audience').isIn(['school_wide', 'class', 'students', 'parents']).withMessage('Invalid accountant audience'),
+  body('target_class_id')
+    .if(body('audience').equals('class'))
+    .isInt({ min: 1 })
+    .withMessage('Class selection is required'),
+  body('target_student_id')
+    .if(body('audience').equals('students'))
+    .isInt({ min: 1 })
+    .withMessage('Student selection is required'),
   body('priority').optional().isIn(['normal', 'urgent', 'info']),
 ], validate, ctrl.createNotice);
 
 router.patch('/accountant/:id', requireRole('admin', 'accountant'), upload.single('attachment'), [
   param('id').isInt(),
 ], validate, ctrl.updateNotice);
+
+router.delete('/accountant/:id', requireRole('admin', 'accountant'), [
+  param('id').isInt(),
+], validate, ctrl.deleteNotice);
 
 // ── Student Portal ───────────────────────────────────────────────────────────
 router.get('/student', requireRole('student'), ctrl.getStudentNotices);

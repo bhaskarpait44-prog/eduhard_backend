@@ -5,6 +5,8 @@ const { sendPushToStudents, sendPushToUsers } = require('../utils/pushNotifier')
 const { invalidateCache } = require('../middlewares/cache');
 const { generateAcademicCalendarPdf } = require('../utils/pdfGenerator');
 const { writeAuditLog, diffFields } = require('../utils/writeAuditLog');
+const { loadUserPermissions } = require('../middlewares/checkPermission');
+const { ADMIN_ROLES } = require('../utils/permissionConstants');
 
 // Ensure column academic_event_id exists in notices table (for sync)
 sequelize.query(`
@@ -162,11 +164,19 @@ exports.list = async (req, res, next) => {
       ae.notify_on_publish, ae.created_by, ae.updated_by, ae.created_at, ae.updated_at
     `;
 
+    const isAdmin = ADMIN_ROLES.includes(req.user?.role);
+    let canManageDrafts = isAdmin;
+    if (!canManageDrafts && req.user?.id) {
+      const perms = await loadUserPermissions(req.user.id, req.user.role);
+      canManageDrafts = perms.has('calendar.create') || perms.has('calendar.edit');
+    }
+
     let query = `
       SELECT ${columns}, c.name as target_class_name, false as is_readonly
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.school_id = :schoolId AND ae.session_id = :sessionId
+      ${canManageDrafts ? '' : 'AND ae.is_published = true'}
     `;
     const replacements = { schoolId, sessionId: session_id };
 

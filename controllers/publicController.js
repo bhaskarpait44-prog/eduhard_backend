@@ -1,7 +1,21 @@
 'use strict';
 
+const fs = require('fs');
 const sequelize = require('../config/database');
 const { escapeHtml } = require('../utils/helpers');
+
+function cleanupUploadedAppFiles(req) {
+  if (!req.files) return;
+  for (const fileArr of Object.values(req.files)) {
+    if (Array.isArray(fileArr)) {
+      for (const file of fileArr) {
+        if (file?.path) {
+          fs.unlink(file.path, () => {});
+        }
+      }
+    }
+  }
+}
 
 // ── GET /api/public/sessions/current ────────────────────────────────────────
 exports.getCurrentSession = async (req, res, next) => {
@@ -11,7 +25,10 @@ exports.getCurrentSession = async (req, res, next) => {
     const [[data]] = await sequelize.query(`
       SELECT 
         s.id, s.name, s.start_date, s.end_date,
-        sch.online_admission_open
+        sch.online_admission_open,
+        sch.name AS school_name,
+        sch.phone AS school_phone,
+        sch.email AS school_email
       FROM sessions s
       JOIN schools sch ON sch.id = s.school_id
       WHERE s.school_id = :schoolId AND s.is_current = true
@@ -60,53 +77,22 @@ exports.createApplication = async (req, res, next, _attempt = 0) => {
       ...rest 
     } = student_data;
     
-    // Validate required fields (email is now optional)
-    if (!first_name || !last_name || !class_id) {
-      return res.fail('Missing required fields.', [], 422);
-    }
-
-    // 1. Duplicate Detection (Aadhar or Name+DOB+Class)
-    const existingChecks = [];
-    const replacements = { first_name, last_name, date_of_birth, class_id };
-
-    let duplicateQuery = `
-      SELECT id FROM applications 
-      WHERE status != 'rejected'
-        AND (
-          (LOWER(student_data->>'first_name') = LOWER(:first_name) 
-           AND LOWER(student_data->>'last_name') = LOWER(:last_name)
-           AND (student_data->>'date_of_birth') = :date_of_birth
-           AND class_id = :class_id)
-    `;
-
-    if (rest.aadhar_no) {
-      duplicateQuery += ` OR (student_data->>'aadhar_no') = :aadhar_no`;
-      replacements.aadhar_no = rest.aadhar_no;
-    }
-    duplicateQuery += `) LIMIT 1;`;
-
-    const [[duplicate]] = await sequelize.query(duplicateQuery, { replacements });
-    if (duplicate) {
-      return res.fail('An active application already exists for this student.', [], 409);
+    // Validate required fields (email is optional)
+    if (!first_name?.trim() || !last_name?.trim() || !class_id || !date_of_birth) {
+      cleanupUploadedAppFiles(req);
+      return res.fail('Missing required fields (first name, last name, date of birth, class).', [], 422);
     }
 
     // Resolve school_id from query or body; default to 1 for single-school deployments
     const schoolId = parseInt(req.query.school_id || req.body.school_id || 1, 10);
 
-    // Validate class_id belongs to this school
-    const [[classCheck]] = await sequelize.query(`
-      SELECT id FROM classes WHERE id = :classId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
-    `, { replacements: { classId: class_id, schoolId } });
-    if (!classCheck) {
-      return res.fail('The selected class does not belong to this school or is not available.', [], 422);
-    }
-
-    // ... existing school/session checks ...
+    // 1. Check school admission toggle & active session BEFORE storing record
     const [[school]] = await sequelize.query(`
       SELECT online_admission_open FROM schools WHERE id = :schoolId;
     `, { replacements: { schoolId } });
 
     if (!school || !school.online_admission_open) {
+      cleanupUploadedAppFiles(req);
       return res.fail('Online admissions are currently closed.', [], 403);
     }
 
@@ -114,17 +100,67 @@ exports.createApplication = async (req, res, next, _attempt = 0) => {
       SELECT id FROM sessions WHERE school_id = :schoolId AND is_current = true LIMIT 1;
     `, { replacements: { schoolId } });
 
-    if (!session) return res.fail('Applications are currently closed (no active session).', [], 400);
+    if (!session) {
+      cleanupUploadedAppFiles(req);
+      return res.fail('Applications are currently closed (no active session).', [], 400);
+    }
 
-    // Handle files - Store as key -> path mapping
+    // Validate class_id belongs to this school
+    const [[classCheck]] = await sequelize.query(`
+      SELECT id FROM classes WHERE id = :classId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
+    `, { replacements: { classId: class_id, schoolId } });
+    if (!classCheck) {
+      cleanupUploadedAppFiles(req);
+      return res.fail('The selected class does not belong to this school or is not available.', [], 422);
+    }
+
+    // 2. Duplicate Detection scoped to school_id (Aadhar or Name+DOB+Class)
+    const replacements = {
+      schoolId,
+      first_name: first_name.trim(),
+      last_name: last_name.trim(),
+      date_of_birth,
+      class_id: Number(class_id),
+    };
+
+    let duplicateQuery = `
+      SELECT id FROM applications 
+      WHERE school_id = :schoolId
+        AND status != 'rejected'
+        AND (
+          (LOWER(student_data->>'first_name') = LOWER(:first_name) 
+           AND LOWER(student_data->>'last_name') = LOWER(:last_name)
+           AND (student_data->>'date_of_birth') = :date_of_birth
+           AND class_id = :class_id)
+    `;
+
+    if (rest.aadhar_no?.trim()) {
+      duplicateQuery += ` OR (student_data->>'aadhar_no') = :aadhar_no`;
+      replacements.aadhar_no = rest.aadhar_no.trim();
+    }
+    duplicateQuery += `) LIMIT 1;`;
+
+    const [[duplicate]] = await sequelize.query(duplicateQuery, { replacements });
+    if (duplicate) {
+      cleanupUploadedAppFiles(req);
+      return res.fail('An active application already exists for this student.', [], 409);
+    }
+
+    // Handle files - Store normalized forward-slash key -> path mapping
     const documents = {};
     if (req.files) {
       Object.keys(req.files).forEach(key => {
         if (req.files[key] && req.files[key][0]) {
-          documents[key] = req.files[key][0].path;
+          documents[key] = req.files[key][0].path.replace(/\\/g, '/');
         }
       });
     }
+
+    const normalizedEmail = email?.trim().toLowerCase() || '';
+    const normalizedFatherEmail = rest.father_email?.trim().toLowerCase() || '';
+    const normalizedMotherEmail = rest.mother_email?.trim().toLowerCase() || '';
+    const normalizedBloodGroup = rest.blood_group === 'Unknown' ? 'unknown' : rest.blood_group;
+    const normalizedIsHostel = rest.is_hostel === true || rest.is_hostel === 'yes' || rest.is_hostel === 'true';
 
     const reference_no = `APP-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
 
@@ -141,14 +177,22 @@ exports.createApplication = async (req, res, next, _attempt = 0) => {
         sessionId: session.id,
         classId: class_id,
         data: JSON.stringify({ 
-          first_name, last_name, email, ...rest, 
+          first_name: first_name.trim(),
+          last_name: last_name.trim(),
+          date_of_birth,
+          ...rest,
+          email: normalizedEmail,
+          father_email: normalizedFatherEmail,
+          mother_email: normalizedMotherEmail,
+          blood_group: normalizedBloodGroup,
+          is_hostel: normalizedIsHostel,
           documents 
         })
       }
     });
 
     // Notify Applicant with Reference Number
-    const parentEmail = (email || rest.father_email);
+    const parentEmail = (normalizedFatherEmail || normalizedEmail);
     if (parentEmail) {
       try {
         const safeFirstName = escapeHtml(first_name);
@@ -183,8 +227,10 @@ exports.createApplication = async (req, res, next, _attempt = 0) => {
       if (_attempt < 2) {
         return exports.createApplication(req, res, next, _attempt + 1);
       }
+      cleanupUploadedAppFiles(req);
       return res.fail('Could not generate a unique reference number. Please try again.', [], 500);
     }
+    cleanupUploadedAppFiles(req);
     next(err);
   }
 };
@@ -200,17 +246,20 @@ exports.getApplicationStatus = async (req, res, next) => {
 
     const [[application]] = await sequelize.query(`
       SELECT 
-        a.id, a.reference_no, a.status, a.student_data, a.created_at,
-        c.name AS class_name, sess.name AS session_name
+        a.id, a.reference_no, a.status, a.remarks, a.student_data, a.created_at,
+        c.name AS class_name, sess.name AS session_name,
+        sch.name AS school_name, sch.phone AS school_phone, sch.email AS school_email
       FROM applications a
       LEFT JOIN classes c ON c.id = a.class_id
       LEFT JOIN sessions sess ON sess.id = a.session_id
-      WHERE a.reference_no = :reference_no 
+      LEFT JOIN schools sch ON sch.id = a.school_id
+      WHERE UPPER(a.reference_no) = UPPER(:reference_no)
         AND (
-          (a.student_data->>'email') = :email
-          OR (a.student_data->>'father_email') = :email
+          LOWER(COALESCE(a.student_data->>'email', '')) = :email
+          OR LOWER(COALESCE(a.student_data->>'father_email', '')) = :email
+          OR LOWER(COALESCE(a.student_data->>'mother_email', '')) = :email
         );
-    `, { replacements: { reference_no, email: email.trim().toLowerCase() } });
+    `, { replacements: { reference_no: reference_no.trim(), email: email.trim().toLowerCase() } });
 
     if (!application) {
       return res.fail('No application found with these details.', [], 404);
@@ -223,7 +272,10 @@ exports.getApplicationStatus = async (req, res, next) => {
       class_name: application.class_name,
       session_name: application.session_name,
       applied_at: application.created_at,
-      rejection_reason: application.student_data.rejection_reason
+      rejection_reason: application.remarks || application.student_data.rejection_reason || null,
+      school_name: application.school_name,
+      school_phone: application.school_phone,
+      school_email: application.school_email,
     });
   } catch (err) { next(err); }
 };

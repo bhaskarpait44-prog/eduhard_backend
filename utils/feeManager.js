@@ -169,12 +169,10 @@ async function generateInvoices(sessionId, options = {}) {
             concessionReason = 'Auto Sibling Discount';
           }
 
-          const amountDue = parseFloat(structure.amount) - concessionAmount;
-
           await sequelize.getQueryInterface().bulkInsert('fee_invoices', [{
             enrollment_id    : enrollment.enrollment_id,
             fee_structure_id : structure.id,
-            amount_due       : amountDue.toFixed(2),
+            amount_due       : parseFloat(structure.amount).toFixed(2),
             amount_paid      : '0.00',
             due_date,
             paid_date        : null,
@@ -240,21 +238,67 @@ async function generateInvoices(sessionId, options = {}) {
  * }}
  */
 async function carryForwardFees(studentId, fromSessionId, toSessionId, options = {}) {
-  const { transaction: externalTransaction } = options;
+  const { transaction: externalTransaction, schoolId = null } = options;
+
+  if (Number(fromSessionId) === Number(toSessionId)) {
+    throw Object.assign(new Error('Source and target sessions must be different.'), { status: 400 });
+  }
 
   const execute = async (t) => {
-    // ── Fetch both enrollments ───────────────────────────────────────────
+    // ── Validate target session is writable and chronologically valid ─────
+    const [[toSessionMeta]] = await sequelize.query(`
+      SELECT id, name, start_date, status, is_locked, school_id
+      FROM sessions
+      WHERE id = :toSessionId
+        ${schoolId ? 'AND school_id = :schoolId' : ''}
+      LIMIT 1;
+    `, { replacements: { toSessionId, ...(schoolId ? { schoolId } : {}) }, transaction: t });
+
+    if (!toSessionMeta) {
+      throw Object.assign(new Error('Target session not found.'), { status: 404 });
+    }
+    if (toSessionMeta.is_locked || ['locked', 'closed', 'archived'].includes(toSessionMeta.status)) {
+      throw Object.assign(
+        new Error(`Target session "${toSessionMeta.name}" is ${toSessionMeta.status}. Cannot carry forward into a locked/closed session.`),
+        { status: 400 }
+      );
+    }
+
+    const [[fromSessionMeta]] = await sequelize.query(`
+      SELECT id, name, start_date, school_id
+      FROM sessions
+      WHERE id = :fromSessionId
+        ${schoolId ? 'AND school_id = :schoolId' : ''}
+      LIMIT 1;
+    `, { replacements: { fromSessionId, ...(schoolId ? { schoolId } : {}) }, transaction: t });
+
+    if (!fromSessionMeta) {
+      throw Object.assign(new Error('Source session not found.'), { status: 404 });
+    }
+    if (new Date(toSessionMeta.start_date) < new Date(fromSessionMeta.start_date)) {
+      throw Object.assign(
+        new Error('Cannot carry forward fees backward into an earlier academic session.'),
+        { status: 400 }
+      );
+    }
+
+    // ── Fetch both active enrollments (school-scoped) ────────────────────
     const [[fromEnrollment]] = await sequelize.query(`
       SELECT e.id, s.name AS session_name
       FROM enrollments e
       JOIN sessions    s ON s.id = e.session_id
-      WHERE e.student_id = :studentId AND e.session_id = :fromSessionId
+      JOIN students   st ON st.id = e.student_id
+      WHERE e.student_id = :studentId
+        AND e.session_id = :fromSessionId
+        AND st.is_deleted = false
+        ${schoolId ? 'AND st.school_id = :schoolId' : ''}
       LIMIT 1;
-    `, { replacements: { studentId, fromSessionId }, transaction: t });
+    `, { replacements: { studentId, fromSessionId, ...(schoolId ? { schoolId } : {}) }, transaction: t });
 
     if (!fromEnrollment) {
-      throw new Error(
-        `No enrollment found for student_id=${studentId} in session_id=${fromSessionId}.`
+      throw Object.assign(
+        new Error(`No enrollment found for student in source session "${fromSessionMeta.name}".`),
+        { status: 404 }
       );
     }
 
@@ -262,14 +306,19 @@ async function carryForwardFees(studentId, fromSessionId, toSessionId, options =
       SELECT e.id, s.name AS session_name
       FROM enrollments e
       JOIN sessions    s ON s.id = e.session_id
-      WHERE e.student_id = :studentId AND e.session_id = :toSessionId
+      JOIN students   st ON st.id = e.student_id
+      WHERE e.student_id = :studentId
+        AND e.session_id = :toSessionId
+        AND e.status = 'active'
+        AND st.is_deleted = false
+        ${schoolId ? 'AND st.school_id = :schoolId' : ''}
       LIMIT 1;
-    `, { replacements: { studentId, toSessionId }, transaction: t });
+    `, { replacements: { studentId, toSessionId, ...(schoolId ? { schoolId } : {}) }, transaction: t });
 
     if (!toEnrollment) {
-      throw new Error(
-        `No enrollment found for student_id=${studentId} in session_id=${toSessionId}. ` +
-        `Create the new session enrollment first.`
+      throw Object.assign(
+        new Error(`Student does not have an active enrollment in "${toSessionMeta.name}". Enroll/promote them first.`),
+        { status: 400 }
       );
     }
 
@@ -549,6 +598,132 @@ async function applyPayment(invoiceId, paymentData, options = {}) {
   return parseFloat(row?.balance || 0);
   }
 
+/**
+ * Generates any missing fee_invoices for a single active enrollment from all
+ * active fee_structures matching its session_id and class_id.
+ * Idempotent: skips any (enrollment_id, fee_structure_id, due_date) already present.
+ *
+ * @param {number} enrollmentId
+ * @param {{ transaction?: import('sequelize').Transaction }} options
+ */
+async function syncInvoicesForEnrollment(enrollmentId, options = {}) {
+  const { transaction: externalTransaction } = options;
+
+  const execute = async (t) => {
+    const [[enrollment]] = await sequelize.query(`
+      SELECT
+        e.id AS enrollment_id,
+        e.session_id,
+        e.class_id,
+        e.student_id,
+        s.family_id,
+        sess.start_date,
+        sess.end_date,
+        (
+          SELECT COUNT(st.id)
+          FROM students st
+          WHERE st.family_id = s.family_id
+            AND st.family_id IS NOT NULL
+            AND st.is_deleted = false
+            AND st.is_active = true
+        ) AS sibling_count
+      FROM enrollments e
+      JOIN students s ON s.id = e.student_id
+      JOIN sessions sess ON sess.id = e.session_id
+      WHERE e.id = :enrollmentId
+        AND e.status = 'active'
+      LIMIT 1;
+    `, { replacements: { enrollmentId }, transaction: t });
+
+    if (!enrollment) {
+      return { enrollmentId, invoicesCreated: 0, invoicesSkipped: 0 };
+    }
+
+    const [structures] = await sequelize.query(`
+      SELECT id, class_id, name, amount, frequency, due_day
+      FROM fee_structures
+      WHERE session_id = :sessionId
+        AND class_id = :classId
+        AND is_active = true;
+    `, {
+      replacements: {
+        sessionId: enrollment.session_id,
+        classId: enrollment.class_id,
+      },
+      transaction: t,
+    });
+
+    if (structures.length === 0) {
+      return { enrollmentId, invoicesCreated: 0, invoicesSkipped: 0 };
+    }
+
+    const hasSiblingDiscount = Number(enrollment.sibling_count || 0) > 1;
+    let invoicesCreated = 0;
+    let invoicesSkipped = 0;
+
+    for (const structure of structures) {
+      const dueDates = buildDueDates(
+        enrollment.start_date,
+        enrollment.end_date,
+        structure.frequency,
+        structure.due_day
+      );
+
+      for (const { due_date } of dueDates) {
+        const [existing] = await sequelize.query(`
+          SELECT id FROM fee_invoices
+          WHERE enrollment_id    = :enrollmentId
+            AND fee_structure_id = :feeStructureId
+            AND due_date         = :dueDate
+          LIMIT 1;
+        `, {
+          replacements: {
+            enrollmentId: enrollment.enrollment_id,
+            feeStructureId: structure.id,
+            dueDate: due_date,
+          },
+          transaction: t,
+        });
+
+        if (existing.length > 0) {
+          invoicesSkipped++;
+          continue;
+        }
+
+        let concessionAmount = 0;
+        let concessionReason = null;
+        if (hasSiblingDiscount && structure.name.toLowerCase().includes('tuition')) {
+          concessionAmount = parseFloat(structure.amount) * 0.10;
+          concessionReason = 'Auto Sibling Discount';
+        }
+
+        await sequelize.getQueryInterface().bulkInsert('fee_invoices', [{
+          enrollment_id         : enrollment.enrollment_id,
+          fee_structure_id      : structure.id,
+          amount_due            : parseFloat(structure.amount).toFixed(2),
+          amount_paid           : '0.00',
+          due_date,
+          paid_date             : null,
+          status                : 'pending',
+          carry_from_invoice_id : null,
+          late_fee_amount       : '0.00',
+          concession_amount     : concessionAmount.toFixed(2),
+          concession_reason     : concessionReason,
+          created_at            : new Date(),
+          updated_at            : new Date(),
+        }], { transaction: t });
+
+        invoicesCreated++;
+      }
+    }
+
+    return { enrollmentId, invoicesCreated, invoicesSkipped };
+  };
+
+  if (externalTransaction) return execute(externalTransaction);
+  return sequelize.transaction(execute);
+}
+
 
   // ─────────────────────────────────────────────────────────────────────────────
   // EXPORTS
@@ -556,6 +731,7 @@ async function applyPayment(invoiceId, paymentData, options = {}) {
 
   module.exports = {
   generateInvoices,
+  syncInvoicesForEnrollment,
   carryForwardFees,
   applyPayment,
   getPendingBalance,

@@ -20,6 +20,7 @@ const feeManager = require('../utils/feeManager');
 const feeController = require('./feeController');
 const { notifyClass, notifyAllStudents, sendNotification } = require('../utils/notification');
 const { invalidateCache } = require('../middlewares/cache');
+const { writeAuditLog } = require('../utils/writeAuditLog');
 
 const PAYMENT_MODES = ['cash', 'online', 'cheque', 'dd', 'upi'];
 const CONCESSION_REASONS = [
@@ -36,6 +37,11 @@ const CONCESSION_REASONS = [
 const toNumber = (value) => {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : 0;
+};
+
+const getLocalDateString = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
 async function resolveSessionId(requestedSessionId, schoolId, allowLocked = false) {
@@ -110,9 +116,15 @@ async function getReceiptPayload(paymentId, schoolId) {
       fp.payment_date,
       fp.payment_mode,
       fp.transaction_ref,
+      fp.upi_id,
+      cp.bank_name,
+      cp.cheque_number,
+      cp.status AS cheque_status,
       fi.id AS invoice_id,
       fi.amount_due,
       fi.amount_paid,
+      fi.late_fee_amount,
+      fi.concession_amount,
       fi.status,
       fi.due_date,
       fs.name AS fee_name,
@@ -122,14 +134,17 @@ async function getReceiptPayload(paymentId, schoolId) {
       s.first_name || ' ' || s.last_name AS student_name,
       c.name AS class_name,
       sec.name AS section_name,
+      sess.name AS session_name,
       u.name AS received_by_name
     FROM fee_payments fp
     JOIN fee_invoices fi ON fi.id = fp.invoice_id
     JOIN fee_structures fs ON fs.id = fi.fee_structure_id
     JOIN enrollments e ON e.id = fi.enrollment_id
+    JOIN sessions sess ON sess.id = e.session_id
     JOIN students s ON s.id = e.student_id
     LEFT JOIN classes c ON c.id = e.class_id
     LEFT JOIN sections sec ON sec.id = e.section_id
+    LEFT JOIN cheque_payments cp ON cp.payment_id = fp.id
     LEFT JOIN users u ON u.id = fp.received_by
     WHERE fp.id = :paymentId
       AND s.school_id = :schoolId
@@ -355,12 +370,14 @@ exports.getTodayStats = async (req, res, next) => {
       SELECT
         COUNT(DISTINCT e.student_id)::int AS student_count,
         COUNT(fi.id)::int AS invoice_count,
-        COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS amount
+        COALESCE(SUM(GREATEST(0, fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid)), 0) AS amount
       FROM fee_invoices fi
-      JOIN enrollments e ON e.id = fi.enrollment_id
+      JOIN enrollments e ON e.id = fi.enrollment_id AND e.status = 'active'
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
+        AND s.is_active = true
         AND fi.status IN ('pending', 'partial')
         AND fi.due_date <= CURRENT_DATE;
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
@@ -373,6 +390,7 @@ exports.getTodayStats = async (req, res, next) => {
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
         AND DATE_TRUNC('month', fp.payment_date::date) = DATE_TRUNC('month', CURRENT_DATE);
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
 
@@ -390,12 +408,13 @@ exports.getTodayStats = async (req, res, next) => {
       SELECT
         COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount), 0) AS total_expected,
         COALESCE(SUM(fi.amount_paid), 0) AS total_collected,
-        COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS total_pending
+        COALESCE(SUM(GREATEST(0, fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid)), 0) AS total_pending
       FROM fee_invoices fi
       JOIN enrollments e ON e.id = fi.enrollment_id
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
-        AND s.school_id = :schoolId;
+        AND s.school_id = :schoolId
+        AND s.is_deleted = false;
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
 
     res.ok({
@@ -459,12 +478,16 @@ exports.getPendingTasks = async (req, res, next) => {
     if (!session) return res.fail('No active session found.', [], 404);
 
     const [[dueToday]] = await sequelize.query(`
-      SELECT COUNT(DISTINCT e.student_id)::int AS student_count, COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS amount
+      SELECT
+        COUNT(DISTINCT e.student_id)::int AS student_count,
+        COALESCE(SUM(GREATEST(0, fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid)), 0) AS amount
       FROM fee_invoices fi
-      JOIN enrollments e ON e.id = fi.enrollment_id
+      JOIN enrollments e ON e.id = fi.enrollment_id AND e.status = 'active'
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
+        AND s.is_active = true
         AND fi.status IN ('pending', 'partial')
         AND fi.due_date = CURRENT_DATE;
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
@@ -472,10 +495,12 @@ exports.getPendingTasks = async (req, res, next) => {
     const [[overdue]] = await sequelize.query(`
       SELECT COUNT(DISTINCT e.student_id)::int AS student_count
       FROM fee_invoices fi
-      JOIN enrollments e ON e.id = fi.enrollment_id
+      JOIN enrollments e ON e.id = fi.enrollment_id AND e.status = 'active'
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
+        AND s.is_active = true
         AND fi.status IN ('pending', 'partial')
         AND fi.due_date <= CURRENT_DATE - INTERVAL '30 days';
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
@@ -489,23 +514,26 @@ exports.getPendingTasks = async (req, res, next) => {
       JOIN students s ON s.id = e.student_id
       WHERE cp.status = 'pending'
         AND e.session_id = :sessionId
-        AND s.school_id = :schoolId;
+        AND s.school_id = :schoolId
+        AND s.is_deleted = false;
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } }).catch(() => [[{ count: 0 }]]);
 
     const [[carryForwardPending]] = await sequelize.query(`
       SELECT COUNT(*)::int AS count
       FROM fee_invoices fi
-      JOIN enrollments e ON e.id = fi.enrollment_id
+      JOIN enrollments e ON e.id = fi.enrollment_id AND e.status = 'active'
       JOIN students s ON s.id = e.student_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
+        AND s.is_active = true
         AND fi.status IN ('pending', 'partial')
         AND fi.due_date < CURRENT_DATE - INTERVAL '60 days';
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
 
     res.ok({
       tasks: [
-        { key: 'due_today', label: 'Students have fees due today', count: dueToday.student_count, amount: dueToday.amount, route: '/accountant/collect' },
+        { key: 'due_today', label: 'Students have fees due today', count: dueToday.student_count, amount: Number(dueToday.amount || 0), route: '/accountant/invoices/due-today' },
         { key: 'pending_cheques', label: 'Cheques pending clearance', count: pendingCheques.count, route: '/accountant/cheques' },
         { key: 'overdue_30', label: 'Overdue students (30+ days)', count: overdue.student_count, route: '/accountant/defaulters' },
         { key: 'carry_forward', label: 'Carry forward review pending', count: carryForwardPending.count, route: '/accountant/carry-forward' },
@@ -520,20 +548,22 @@ exports.getWeekTrend = async (req, res, next) => {
     if (!session) return res.fail('No active session found.', [], 404);
 
     const [rows] = await sequelize.query(`
+      WITH scoped_payments AS (
+        SELECT fp.payment_date::date AS paid_on, fp.amount
+        FROM fee_payments fp
+        JOIN fee_invoices fi ON fi.id = fp.invoice_id
+        JOIN enrollments e ON e.id = fi.enrollment_id
+        JOIN students s ON s.id = e.student_id
+        WHERE e.session_id = :sessionId
+          AND s.school_id = :schoolId
+          AND s.is_deleted = false
+          AND fp.payment_date::date BETWEEN CURRENT_DATE - INTERVAL '6 days' AND CURRENT_DATE
+      )
       SELECT
         day::date AS collection_date,
-        COALESCE(SUM(fp.amount), 0) AS amount
+        COALESCE(SUM(sp.amount), 0) AS amount
       FROM generate_series(CURRENT_DATE - INTERVAL '6 days', CURRENT_DATE, INTERVAL '1 day') day
-      LEFT JOIN fee_payments fp
-        ON fp.payment_date = day::date
-      LEFT JOIN fee_invoices fi
-        ON fi.id = fp.invoice_id
-      LEFT JOIN enrollments e
-        ON e.id = fi.enrollment_id
-       AND e.session_id = :sessionId
-      LEFT JOIN students s
-        ON s.id = e.student_id
-       AND s.school_id = :schoolId
+      LEFT JOIN scoped_payments sp ON sp.paid_on = day::date
       GROUP BY day
       ORDER BY day ASC;
     `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
@@ -572,6 +602,9 @@ exports.searchStudents = async (req, res, next) => {
         ON fi.enrollment_id = e.id
        AND fi.status IN ('pending', 'partial')
       WHERE s.school_id = :schoolId
+        AND s.is_deleted = false
+        AND s.is_active = true
+        AND e.status = 'active'
         AND (
           s.admission_no ILIKE :query
           OR CONCAT(s.first_name, ' ', s.last_name) ILIKE :query
@@ -604,6 +637,7 @@ exports.getStudentPendingInvoices = async (req, res, next) => {
     const current = pending.filter((invoice) => !invoice.carry_from_invoice_id);
 
     res.ok({
+      session_name: session.name,
       student: payload.student,
       summary: payload.summary,
       pending_invoices: current,
@@ -677,6 +711,8 @@ exports.collectFees = async (req, res, next) => {
     let remaining = paymentAmount;
     const applied = [];
 
+    const effectiveRef = reference || (payment_mode === 'cheque' ? cheque_number : null) || null;
+
     await sequelize.transaction(async (t) => {
       for (const invoice of invoices) {
         if (remaining <= 0) break;
@@ -688,7 +724,7 @@ exports.collectFees = async (req, res, next) => {
           amount: allocation,
           paymentDate: payment_date,
           paymentMode: payment_mode,
-          transactionRef: reference || null,
+          transactionRef: effectiveRef,
           receivedBy: req.user.id,
           upiId: upi_id || null,
         }, { transaction: t });
@@ -725,6 +761,7 @@ exports.collectFees = async (req, res, next) => {
           payment_id: result.paymentId,
           invoice_id: invoice.id,
           fee_name: invoice.fee_name,
+          due_date: invoice.due_date,
           amount_applied: allocation,
           new_status: result.newStatus,
           receipt_no: buildReceiptNo(result.paymentId, payment_date),
@@ -735,6 +772,7 @@ exports.collectFees = async (req, res, next) => {
 
     res.ok({
       student_id,
+      session_name: session.name,
       total_requested: paymentAmount,
       total_applied: Number((paymentAmount - remaining).toFixed(2)),
       unapplied_amount: remaining,
@@ -743,10 +781,12 @@ exports.collectFees = async (req, res, next) => {
       meta: {
         payment_mode,
         payment_date,
-        reference: reference || null,
+        reference: effectiveRef,
         bank_name: bank_name || null,
         cheque_number: cheque_number || null,
+        cheque_date: payment_mode === 'cheque' ? (cheque_date || payment_date) : null,
         upi_id: upi_id || null,
+        remarks: remarks || null,
       },
     }, 'Fee collection completed.', 201);
 
@@ -1043,15 +1083,76 @@ exports.generateFeeInvoices = feeController.generate;
 
 exports.updateFeeStructure = async (req, res, next) => {
   try {
-    const updates = [];
-    const replacements = { id: req.params.id };
+    const schoolId = req.user.school_id;
+    const { id } = req.params;
 
-    ['name', 'amount', 'frequency', 'due_day', 'is_active'].forEach((field) => {
-      if (req.body[field] !== undefined) {
-        updates.push(`${field} = :${field}`);
-        replacements[field] = req.body[field];
+    const [[existing]] = await sequelize.query(`
+      SELECT fs.id, fs.class_id, c.name AS class_name, c.stream AS class_stream, s.is_locked
+      FROM fee_structures fs
+      JOIN classes c ON c.id = fs.class_id
+      JOIN sessions s ON s.id = fs.session_id
+      WHERE fs.id = :id
+        AND c.school_id = :schoolId
+        AND s.school_id = :schoolId
+      LIMIT 1;
+    `, { replacements: { id, schoolId } });
+
+    if (!existing) return res.fail('Fee structure not found.', [], 404);
+    if (existing.is_locked) return res.fail('Session is locked. Cannot modify fee structure.', [], 400);
+
+    const updates = [];
+    const replacements = { id };
+
+    if (req.body.name !== undefined) {
+      const cleanName = String(req.body.name || '').trim();
+      if (cleanName.length < 3 || cleanName.length > 150) {
+        return res.fail('Fee name must be between 3 and 150 characters.', [], 422);
       }
-    });
+      updates.push('name = :name');
+      replacements.name = cleanName;
+    }
+
+    if (req.body.amount !== undefined) {
+      const amt = parseFloat(req.body.amount);
+      if (Number.isNaN(amt) || amt <= 0 || amt > 100000) {
+        return res.fail('Amount must be greater than 0 and up to 1,00,000.', [], 422);
+      }
+      updates.push('amount = :amount');
+      replacements.amount = amt.toFixed(2);
+    }
+
+    if (req.body.frequency !== undefined) {
+      if (!['monthly', 'quarterly', 'annual', 'one_time'].includes(req.body.frequency)) {
+        return res.fail('Invalid frequency.', [], 422);
+      }
+      updates.push('frequency = :frequency');
+      replacements.frequency = req.body.frequency;
+    }
+
+    if (req.body.due_day !== undefined) {
+      const day = parseInt(req.body.due_day, 10);
+      if (Number.isNaN(day) || day < 1 || day > 28) {
+        return res.fail('Due day must be between 1 and 28.', [], 422);
+      }
+      updates.push('due_day = :due_day');
+      replacements.due_day = day;
+    }
+
+    if (req.body.is_optional !== undefined) {
+      updates.push('is_optional = :is_optional');
+      replacements.is_optional = Boolean(req.body.is_optional);
+    }
+
+    if (req.body.remarks !== undefined) {
+      const cleanRemarks = req.body.remarks === null ? null : String(req.body.remarks).trim().slice(0, 255) || null;
+      updates.push('remarks = :remarks');
+      replacements.remarks = cleanRemarks;
+    }
+
+    if (req.body.is_active !== undefined) {
+      updates.push('is_active = :is_active');
+      replacements.is_active = Boolean(req.body.is_active);
+    }
 
     if (updates.length === 0) return res.fail('No fee structure fields provided.', [], 422);
 
@@ -1062,82 +1163,102 @@ exports.updateFeeStructure = async (req, res, next) => {
       RETURNING *;
     `, { replacements });
 
-    if (!updated) return res.fail('Fee structure not found.', [], 404);
     await writeFinancialAudit(req, 'fee_structures', updated.id, 'updated', JSON.stringify(req.body), 'Fee structure updated');
-    res.ok(updated, 'Fee structure updated.');
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    res.ok({ ...updated, class_name: existing.class_name, class_stream: existing.class_stream }, 'Fee structure updated.');
   } catch (err) { next(err); }
 };
 
 exports.copyFeeStructureFromSession = async (req, res, next) => {
   try {
+    const schoolId = req.user.school_id;
     const { from_session_id, to_session_id, class_id } = req.body;
 
-    const rows = await sequelize.transaction(async (t) => {
-      await sequelize.query(`DELETE FROM fee_structures WHERE session_id = :toSessionId AND class_id = :classId;`, {
-        replacements: { toSessionId: to_session_id, classId: class_id },
-        transaction: t,
-      });
+    if (!from_session_id || !to_session_id) {
+      return res.fail('Source and target sessions are required.', [], 422);
+    }
+    if (String(from_session_id) === String(to_session_id)) {
+      return res.fail('Source and target sessions must be different.', [], 422);
+    }
 
-      const [inserted] = await sequelize.query(`
-        INSERT INTO fee_structures (session_id, class_id, name, amount, frequency, due_day, is_active, created_at, updated_at)
-        SELECT :toSessionId, class_id, name, amount, frequency, due_day, is_active, NOW(), NOW()
-        FROM fee_structures
-        WHERE session_id = :fromSessionId AND class_id = :classId
+    const [[fromSess]] = await sequelize.query(
+      `SELECT id FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1;`,
+      { replacements: { id: from_session_id, schoolId } }
+    );
+    if (!fromSess) return res.fail('Source session not found.', [], 404);
+
+    const [[toSess]] = await sequelize.query(
+      `SELECT id, is_locked FROM sessions WHERE id = :id AND school_id = :schoolId LIMIT 1;`,
+      { replacements: { id: to_session_id, schoolId } }
+    );
+    if (!toSess) return res.fail('Target session not found.', [], 404);
+    if (toSess.is_locked) return res.fail('Target session is locked. Cannot copy fee structure into it.', [], 400);
+
+    if (class_id) {
+      const [[cls]] = await sequelize.query(
+        `SELECT id FROM classes WHERE id = :classId AND school_id = :schoolId AND is_deleted = false LIMIT 1;`,
+        { replacements: { classId: class_id, schoolId } }
+      );
+      if (!cls) return res.fail('Target class not found.', [], 404);
+    }
+
+    const inserted = await sequelize.transaction(async (t) => {
+      const classFilter = class_id ? 'AND src.class_id = :classId' : '';
+      const [rows] = await sequelize.query(`
+        INSERT INTO fee_structures (session_id, class_id, name, amount, frequency, due_day, is_optional, remarks, is_active, created_at, updated_at)
+        SELECT :toSessionId, src.class_id, src.name, src.amount, src.frequency, src.due_day, src.is_optional, src.remarks, true, NOW(), NOW()
+        FROM fee_structures src
+        JOIN classes c ON c.id = src.class_id
+        WHERE src.session_id = :fromSessionId
+          AND src.is_active = true
+          AND c.school_id = :schoolId
+          AND c.is_deleted = false
+          ${classFilter}
+          AND NOT EXISTS (
+            SELECT 1 FROM fee_structures existing
+            WHERE existing.session_id = :toSessionId
+              AND existing.class_id = src.class_id
+              AND LOWER(existing.name) = LOWER(src.name)
+              AND existing.is_active = true
+          )
         RETURNING id;
       `, {
         replacements: {
           fromSessionId: from_session_id,
           toSessionId: to_session_id,
-          class_id: class_id,
+          schoolId,
+          ...(class_id ? { classId: class_id } : {}),
         },
         transaction: t,
       });
-      return inserted;
+      return rows;
     });
 
-    res.ok({ copied_count: rows.length }, 'Fee structure copied from previous session.');
+    await writeFinancialAudit(
+      req,
+      'fee_structures',
+      to_session_id,
+      'copied',
+      `${inserted.length} component(s) copied from session ${from_session_id}`,
+      'Copied fee structure from previous session'
+    );
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    res.ok(
+      { copied_count: inserted.length },
+      inserted.length > 0
+        ? `Copied ${inserted.length} fee component(s) to target session.`
+        : 'No new fee components to copy (matching components already exist).'
+    );
   } catch (err) { next(err); }
 };
 
 exports.getInvoices = feeController.getInvoices;
 
-exports.getOverdueInvoices = async (req, res, next) => {
-  req.query.status = req.query.status || 'pending';
-  return feeController.getInvoices(req, res, next);
-};
+exports.getOverdueInvoices = (req, res, next) => feeController.queryInvoices(req, res, next, 'overdue');
 
-exports.getDueTodayInvoices = async (req, res, next) => {
-  try {
-    const session = await resolveSessionId(req.query.session_id, req.user.school_id, true);
-    if (!session) return res.fail('No active session found.', [], 404);
-
-    const [invoices] = await sequelize.query(`
-      SELECT
-        fi.id,
-        fi.due_date,
-        fi.amount_due,
-        fi.amount_paid,
-        fi.status,
-        fs.name AS fee_name,
-        s.first_name || ' ' || s.last_name AS student_name,
-        s.admission_no,
-        c.name AS class_name,
-        COALESCE(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid, 0) AS balance
-      FROM fee_invoices fi
-      JOIN fee_structures fs ON fs.id = fi.fee_structure_id
-      JOIN enrollments e ON e.id = fi.enrollment_id
-      JOIN students s ON s.id = e.student_id
-      LEFT JOIN classes c ON c.id = e.class_id
-      WHERE e.session_id = :sessionId
-        AND s.school_id = :schoolId
-        AND fi.status IN ('pending', 'partial')
-        AND fi.due_date <= CURRENT_DATE
-      ORDER BY fi.due_date ASC, balance DESC;
-    `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
-
-    res.ok({ invoices }, 'Invoices due today loaded.');
-  } catch (err) { next(err); }
-};
+exports.getDueTodayInvoices = (req, res, next) => feeController.queryInvoices(req, res, next, 'due_today');
 
 exports.getReceipts = feeController.getReceipts;
 exports.getReceiptById = exports.getReceipt;
@@ -1177,12 +1298,24 @@ exports.downloadDefaultersPdf = feeController.downloadDefaultersPdf;
 exports.sendDefaulterReminder = async (req, res, next) => {
   try {
     const { student_ids = [], type = 'sms', message = '' } = req.body;
-    if (!Array.isArray(student_ids) || student_ids.length === 0) {
+    const uniqueIds = [...new Set(student_ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) {
       return res.fail('student_ids is required.', [], 422);
     }
-    const noticeMessage = message || 'Fee reminder: your fee payment is pending. Please clear the outstanding dues as soon as possible.';
 
-    const rows = student_ids.map((studentId) => ({
+    const validStudentIds = [];
+    for (const studentId of uniqueIds) {
+      const student = await ensureStudentBelongsToSchool(studentId, req.user.school_id);
+      if (student) validStudentIds.push(studentId);
+    }
+
+    if (validStudentIds.length === 0) {
+      return res.fail('No eligible students found in your school.', [], 404);
+    }
+
+    const noticeMessage = String(message || '').trim() || 'Fee reminder: your fee payment is pending. Please clear the outstanding dues as soon as possible.';
+
+    const rows = validStudentIds.map((studentId) => ({
       school_id: req.user.school_id,
       student_id: studentId,
       invoice_id: null,
@@ -1197,22 +1330,71 @@ exports.sendDefaulterReminder = async (req, res, next) => {
     }));
 
     await sequelize.getQueryInterface().bulkInsert('fee_reminders', rows).catch(() => {});
+
     const notices = [];
-    for (const studentId of student_ids) {
-      const student = await ensureStudentBelongsToSchool(studentId, req.user.school_id);
-      if (!student) continue;
+    for (const studentId of validStudentIds) {
       notices.push(await createFeeNotice(req, {
         title: 'Fee Payment Reminder',
         content: noticeMessage,
         targetScope: 'specific_student',
-        targetStudentId: Number(studentId),
+        targetStudentId: studentId,
       }));
     }
-    res.ok({ sent: student_ids.length, notices_created: notices.length, type }, 'Reminders sent.');
+
+    invalidateCache(req.user.school_id, '/api/accountant*');
+    res.ok(
+      { sent: validStudentIds.length, notices_created: notices.length, type },
+      `Reminders sent to ${validStudentIds.length} student(s).`
+    );
   } catch (err) { next(err); }
 };
 
 exports.sendBulkDefaulterReminder = exports.sendDefaulterReminder;
+
+exports.getReminderHistory = async (req, res, next) => {
+  try {
+    const { channel = '', search = '', limit = 50 } = req.query;
+    const maxRows = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+    const trimmedSearch = String(search || '').trim();
+
+    const [reminders] = await sequelize.query(`
+      SELECT
+        fr.id,
+        fr.student_id,
+        fr.reminder_type,
+        fr.contact_channel,
+        fr.message,
+        fr.sent_at,
+        fr.status,
+        s.admission_no,
+        s.first_name || ' ' || s.last_name AS student_name,
+        u.name AS sent_by_name
+      FROM fee_reminders fr
+      JOIN students s ON s.id = fr.student_id
+      LEFT JOIN users u ON u.id = fr.sent_by
+      WHERE fr.school_id = :schoolId
+        AND s.is_deleted = false
+        AND (:channel = '' OR fr.contact_channel = :channel)
+        AND (
+          :search = '%%'
+          OR s.admission_no ILIKE :search
+          OR CONCAT(s.first_name, ' ', s.last_name) ILIKE :search
+          OR COALESCE(fr.message, '') ILIKE :search
+        )
+      ORDER BY fr.sent_at DESC, fr.id DESC
+      LIMIT :limit;
+    `, {
+      replacements: {
+        schoolId: req.user.school_id,
+        channel: String(channel || '').trim().toLowerCase(),
+        search: `%${trimmedSearch}%`,
+        limit: maxRows,
+      },
+    }).catch(() => [[]]);
+
+    res.ok({ reminders }, 'Reminder history loaded.');
+  } catch (err) { next(err); }
+};
 
 exports.getNotices = async (req, res, next) => {
   try {
@@ -1296,6 +1478,9 @@ exports.getConcessions = async (req, res, next) => {
     const session = await resolveSessionId(req.query.session_id, req.user.school_id, true);
     if (!session) return res.fail('No active session found.', [], 404);
 
+    const classId = req.query.class_id ? parseInt(req.query.class_id, 10) : null;
+    const search = `%${String(req.query.search || '').trim()}%`;
+
     const [rows] = await sequelize.query(`
       SELECT
         fi.id AS invoice_id,
@@ -1316,11 +1501,30 @@ exports.getConcessions = async (req, res, next) => {
       JOIN fee_structures fs ON fs.id = fi.fee_structure_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
         AND fi.concession_amount > 0
+        AND (:classId IS NULL OR e.class_id = :classId)
+        AND (
+          :search = '%%'
+          OR s.admission_no ILIKE :search
+          OR CONCAT(s.first_name, ' ', s.last_name) ILIKE :search
+          OR fs.name ILIKE :search
+        )
       ORDER BY fi.updated_at DESC;
-    `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
+    `, { replacements: { sessionId: session.id, schoolId: req.user.school_id, classId, search } });
 
-    res.ok({ concessions: rows, reasons: CONCESSION_REASONS }, 'Concessions loaded.');
+    const totalOriginal = rows.reduce((sum, r) => sum + toNumber(r.original_amount), 0);
+    const totalConcession = rows.reduce((sum, r) => sum + toNumber(r.concession_amount), 0);
+
+    res.ok({
+      summary: {
+        total_concessions: rows.length,
+        total_original_amount: Number(totalOriginal.toFixed(2)),
+        total_concession_amount: Number(totalConcession.toFixed(2)),
+      },
+      concessions: rows,
+      reasons: CONCESSION_REASONS,
+    }, 'Concessions loaded.');
   } catch (err) { next(err); }
 };
 
@@ -1400,7 +1604,7 @@ exports.getConcessionReport = exports.getConcessions;
 
 exports.getDailyReport = async (req, res, next) => {
   try {
-    const date = req.query.date || new Date().toISOString().slice(0, 10);
+    const date = req.query.date || getLocalDateString();
     const session = await resolveSessionId(req.query.session_id, req.user.school_id, true);
     if (!session) return res.fail('No active session found.', [], 404);
 
@@ -1445,7 +1649,7 @@ exports.getDailyReport = async (req, res, next) => {
       date,
       session,
       summary: {
-        total_collection: aggregate.total_collection,
+        total_collection: Number(aggregate.total_collection.toFixed(2)),
         total_transactions: aggregate.total_transactions,
       },
       mode_breakdown,
@@ -1456,8 +1660,13 @@ exports.getDailyReport = async (req, res, next) => {
 
 exports.getMonthlyReport = async (req, res, next) => {
   try {
-    const month = Number(req.query.month || new Date().getMonth() + 1);
-    const year = Number(req.query.year || new Date().getFullYear());
+    const month = parseInt(req.query.month || new Date().getMonth() + 1, 10);
+    const year = parseInt(req.query.year || new Date().getFullYear(), 10);
+
+    if (!month || month < 1 || month > 12 || !year || year < 2000 || year > 2100) {
+      return res.fail('Valid month (1-12) and year are required.', [], 422);
+    }
+
     const session = await resolveSessionId(req.query.session_id, req.user.school_id, true);
     if (!session) return res.fail('No active session found.', [], 404);
 
@@ -1478,7 +1687,20 @@ exports.getMonthlyReport = async (req, res, next) => {
       ORDER BY fp.payment_date;
     `, { replacements: { schoolId: req.user.school_id, sessionId: session.id, month, year } });
 
-    res.ok({ month, year, session, days }, 'Monthly report loaded.');
+    const totalCollection = days.reduce((sum, d) => sum + toNumber(d.collection), 0);
+    const totalTransactions = days.reduce((sum, d) => sum + Number(d.transactions || 0), 0);
+
+    res.ok({
+      month,
+      year,
+      session,
+      summary: {
+        total_collection: Number(totalCollection.toFixed(2)),
+        total_transactions: totalTransactions,
+        collection_days: days.length,
+      },
+      days,
+    }, 'Monthly report loaded.');
   } catch (err) { next(err); }
 };
 
@@ -1490,9 +1712,17 @@ exports.getConcessionsReport = exports.getConcessionReport;
 exports.buildCustomReport = async (req, res, next) => {
   try {
     const { filters = {}, include = {} } = req.body || {};
-    const session = await resolveSessionId(filters.session_id, req.user.school_id);
+    const session = await resolveSessionId(filters.session_id, req.user.school_id, true);
     if (!session) return res.fail('No active session found.', [], 404);
-    const payload = await sequelize.query(`
+
+    const classId = filters.class_id ? parseInt(filters.class_id, 10) : null;
+    const status = filters.status && ['pending', 'partial', 'paid'].includes(filters.status) ? filters.status : null;
+    const dueOnly = Boolean(filters.due_only);
+    const dateFrom = filters.date_from ? String(filters.date_from).trim() : null;
+    const dateTo = filters.date_to ? String(filters.date_to).trim() : null;
+    const search = `%${String(filters.search || '').trim()}%`;
+
+    const [rows] = await sequelize.query(`
       SELECT
         s.id,
         s.admission_no,
@@ -1501,42 +1731,121 @@ exports.buildCustomReport = async (req, res, next) => {
         sec.name AS section_name,
         COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount), 0) AS total_due,
         COALESCE(SUM(fi.amount_paid), 0) AS total_paid,
-        COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS balance
+        COALESCE(SUM(GREATEST(0, fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid)), 0) AS balance
       FROM students s
-      JOIN enrollments e ON e.student_id = s.id AND e.session_id = :sessionId
+      JOIN enrollments e ON e.student_id = s.id AND e.session_id = :sessionId AND e.status = 'active'
       LEFT JOIN classes c ON c.id = e.class_id
       LEFT JOIN sections sec ON sec.id = e.section_id
       LEFT JOIN fee_invoices fi ON fi.enrollment_id = e.id
+        AND (:status IS NULL OR fi.status::text = :status)
+        AND (:dateFrom IS NULL OR fi.due_date >= CAST(:dateFrom AS DATE))
+        AND (:dateTo IS NULL OR fi.due_date <= CAST(:dateTo AS DATE))
       WHERE s.school_id = :schoolId
-      GROUP BY s.id, c.name, sec.name
+        AND s.is_deleted = false
+        AND s.is_active = true
+        AND (:classId IS NULL OR e.class_id = :classId)
+        AND (
+          :search = '%%'
+          OR s.admission_no ILIKE :search
+          OR CONCAT(s.first_name, ' ', s.last_name) ILIKE :search
+        )
+      GROUP BY s.id, s.admission_no, s.first_name, s.last_name, c.name, sec.name
+      ${dueOnly ? 'HAVING COALESCE(SUM(GREATEST(0, fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid)), 0) > 0' : ''}
       ORDER BY student_name;
-    `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
-    res.ok({ include, filters, rows: payload[0] }, 'Custom report built.');
+    `, {
+      replacements: {
+        sessionId: session.id,
+        schoolId: req.user.school_id,
+        classId,
+        status,
+        dateFrom,
+        dateTo,
+        search,
+      },
+    });
+
+    const totalDue = rows.reduce((sum, r) => sum + toNumber(r.total_due), 0);
+    const totalPaid = rows.reduce((sum, r) => sum + toNumber(r.total_paid), 0);
+    const totalBalance = rows.reduce((sum, r) => sum + toNumber(r.balance), 0);
+
+    res.ok({
+      include,
+      filters,
+      summary: {
+        total_students: rows.length,
+        total_due_amount: Number(totalDue.toFixed(2)),
+        total_collected: Number(totalPaid.toFixed(2)),
+        total_pending_balance: Number(totalBalance.toFixed(2)),
+      },
+      rows,
+    }, 'Custom report built.');
   } catch (err) { next(err); }
 };
+
+async function recordCarryForwardLogs({ studentId, fromSessionId, toSessionId, carriedBy, carryResult, notePrefix, transaction }) {
+  for (const row of carryResult.details || []) {
+    await sequelize.query(`
+      INSERT INTO fee_carry_forwards
+        (old_session_id, new_session_id, student_id, old_invoice_id, amount, carried_by, carried_at, notes, created_at, updated_at)
+      VALUES
+        (:oldSessionId, :newSessionId, :studentId, :oldInvoiceId, :amount, :carriedBy, NOW(), :notes, NOW(), NOW());
+    `, {
+      replacements: {
+        oldSessionId: fromSessionId,
+        newSessionId: toSessionId,
+        studentId,
+        oldInvoiceId: row.originalInvoiceId,
+        amount: row.balanceCarried,
+        carriedBy,
+        notes: `${notePrefix} ${carryResult.toSession}`,
+      },
+      transaction,
+    });
+  }
+}
 
 exports.getCarryForwardEligible = async (req, res, next) => {
   try {
     const session = await resolveSessionId(req.query.session_id, req.user.school_id, true);
     if (!session) return res.fail('No active session found.', [], 404);
+    const toSessionId = req.query.to_session_id ? Number(req.query.to_session_id) : null;
+
     const [students] = await sequelize.query(`
       SELECT
         s.id AS student_id,
         s.admission_no,
         s.first_name || ' ' || s.last_name AS student_name,
         c.name AS class_name,
+        sec.name AS section_name,
         COUNT(fi.id)::int AS invoices_count,
-        COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS total_pending
+        COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) AS total_pending,
+        BOOL_OR(e2.id IS NOT NULL) AS has_target_enrollment,
+        MAX(c2.name) AS target_class_name
       FROM fee_invoices fi
       JOIN enrollments e ON e.id = fi.enrollment_id
       JOIN students s ON s.id = e.student_id
       LEFT JOIN classes c ON c.id = e.class_id
+      LEFT JOIN sections sec ON sec.id = e.section_id
+      LEFT JOIN enrollments e2
+        ON :toSessionId IS NOT NULL
+       AND e2.student_id = s.id
+       AND e2.session_id = :toSessionId
+       AND e2.status = 'active'
+      LEFT JOIN classes c2 ON c2.id = e2.class_id
       WHERE e.session_id = :sessionId
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
         AND fi.status IN ('pending', 'partial')
-      GROUP BY s.id, c.name
-      ORDER BY total_pending DESC;
-    `, { replacements: { sessionId: session.id, schoolId: req.user.school_id } });
+      GROUP BY s.id, c.name, sec.name
+      HAVING COALESCE(SUM(fi.amount_due + fi.late_fee_amount - fi.concession_amount - fi.amount_paid), 0) > 0
+      ORDER BY BOOL_OR(e2.id IS NOT NULL) DESC, total_pending DESC;
+    `, {
+      replacements: {
+        sessionId: session.id,
+        schoolId: req.user.school_id,
+        toSessionId,
+      },
+    });
     res.ok({ students }, 'Carry-forward eligible students loaded.');
   } catch (err) { next(err); }
 };
@@ -1544,65 +1853,64 @@ exports.getCarryForwardEligible = async (req, res, next) => {
 exports.carryForwardSingle = async (req, res, next) => {
   try {
     const { student_id, from_session_id, to_session_id } = req.body;
-    
+    const schoolId = req.user.school_id;
+
     const result = await sequelize.transaction(async (t) => {
-      const carryResult = await feeManager.carryForwardFees(student_id, from_session_id, to_session_id, { transaction: t });
-      
-      for (const row of carryResult.details || []) {
-        await sequelize.query(`
-          INSERT INTO fee_carry_forwards
-            (old_session_id, new_session_id, student_id, old_invoice_id, amount, carried_by, carried_at, notes, created_at, updated_at)
-          VALUES
-            (:oldSessionId, :newSessionId, :studentId, :oldInvoiceId, :amount, :carriedBy, NOW(), :notes, NOW(), NOW());
-        `, {
-          replacements: {
-            oldSessionId: from_session_id,
-            newSessionId: to_session_id,
-            studentId: student_id,
-            oldInvoiceId: row.originalInvoiceId,
-            amount: row.balanceCarried,
-            carriedBy: req.user.id,
-            notes: `Auto carry forward to ${carryResult.toSession}`,
-          },
-          transaction: t,
-        });
-      }
+      const carryResult = await feeManager.carryForwardFees(student_id, from_session_id, to_session_id, {
+        transaction: t,
+        schoolId,
+      });
+
+      await recordCarryForwardLogs({
+        studentId: student_id,
+        fromSessionId: from_session_id,
+        toSessionId: to_session_id,
+        carriedBy: req.user.id,
+        carryResult,
+        notePrefix: 'Auto carry forward to',
+        transaction: t,
+      });
+
       return carryResult;
     });
 
-    res.ok(result, 'Carry forward completed.');
-  } catch (err) { next(err); }
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/accountant*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    invalidateCache(schoolId, '/api/student*');
+
+    res.ok(result, `${result.invoicesCarried} invoice(s) carried forward.`);
+  } catch (err) {
+    if (err.status) return res.fail(err.message, [], err.status);
+    next(err);
+  }
 };
 
 exports.carryForwardBulk = async (req, res, next) => {
   try {
     const { student_ids = [], from_session_id, to_session_id } = req.body;
+    const schoolId = req.user.school_id;
+    const uniqueStudentIds = [...new Set(student_ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
     const results = [];
-    
-    for (const studentId of student_ids) {
+
+    for (const studentId of uniqueStudentIds) {
       try {
         const studentResult = await sequelize.transaction(async (t) => {
-          const carryResult = await feeManager.carryForwardFees(studentId, from_session_id, to_session_id, { transaction: t });
-          
-          for (const row of carryResult.details || []) {
-            await sequelize.query(`
-              INSERT INTO fee_carry_forwards
-                (old_session_id, new_session_id, student_id, old_invoice_id, amount, carried_by, carried_at, notes, created_at, updated_at)
-              VALUES
-                (:oldSessionId, :newSessionId, :studentId, :oldInvoiceId, :amount, :carriedBy, NOW(), :notes, NOW(), NOW());
-            `, {
-              replacements: {
-                oldSessionId: from_session_id,
-                newSessionId: to_session_id,
-                studentId: studentId,
-                oldInvoiceId: row.originalInvoiceId,
-                amount: row.balanceCarried,
-                carriedBy: req.user.id,
-                notes: `Bulk carry forward to ${carryResult.toSession}`,
-              },
-              transaction: t,
-            });
-          }
+          const carryResult = await feeManager.carryForwardFees(studentId, from_session_id, to_session_id, {
+            transaction: t,
+            schoolId,
+          });
+
+          await recordCarryForwardLogs({
+            studentId,
+            fromSessionId: from_session_id,
+            toSessionId: to_session_id,
+            carriedBy: req.user.id,
+            carryResult,
+            notePrefix: 'Bulk carry forward to',
+            transaction: t,
+          });
+
           return carryResult;
         });
         results.push({ student_id: studentId, status: 'success', data: studentResult });
@@ -1610,8 +1918,19 @@ exports.carryForwardBulk = async (req, res, next) => {
         results.push({ student_id: studentId, status: 'error', message: err.message });
       }
     }
-    
-    res.ok({ results, processed: results.length }, 'Bulk carry forward completed.');
+
+    const successCount = results.filter((r) => r.status === 'success' && (r.data?.invoicesCarried || 0) > 0).length;
+    const errorCount = results.filter((r) => r.status === 'error').length;
+
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/accountant*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    invalidateCache(schoolId, '/api/student*');
+
+    res.ok(
+      { results, processed: results.length, success_count: successCount, error_count: errorCount },
+      `Carry forward processed: ${successCount} succeeded${errorCount > 0 ? `, ${errorCount} skipped` : ''}.`
+    );
   } catch (err) { next(err); }
 };
 
@@ -1684,21 +2003,55 @@ exports.getRefundReport = exports.getRefunds;
 
 exports.getCheques = async (req, res, next) => {
   try {
+    const statusFilter = ['pending', 'cleared', 'bounced'].includes(String(req.query.status || '').toLowerCase())
+      ? String(req.query.status).toLowerCase()
+      : null;
+    const search = `%${String(req.query.search || '').trim()}%`;
+
     const [cheques] = await sequelize.query(`
       SELECT
         cp.*,
         fp.amount,
         fp.payment_date,
+        fp.invoice_id,
+        CONCAT('RCP-', EXTRACT(YEAR FROM fp.payment_date)::int, '-', LPAD(fp.id::text, 5, '0')) AS receipt_no,
+        fs.name AS fee_name,
+        fi.due_date,
+        s.id AS student_id,
         s.first_name || ' ' || s.last_name AS student_name,
-        s.admission_no
+        s.admission_no,
+        c.name AS class_name,
+        sec.name AS section_name,
+        cu.name AS cleared_by_name
       FROM cheque_payments cp
       JOIN fee_payments fp ON fp.id = cp.payment_id
       JOIN fee_invoices fi ON fi.id = fp.invoice_id
+      JOIN fee_structures fs ON fs.id = fi.fee_structure_id
       JOIN enrollments e ON e.id = fi.enrollment_id
       JOIN students s ON s.id = e.student_id
+      LEFT JOIN classes c ON c.id = e.class_id
+      LEFT JOIN sections sec ON sec.id = e.section_id
+      LEFT JOIN users cu ON cu.id = cp.cleared_by
       WHERE s.school_id = :schoolId
-      ORDER BY cp.created_at DESC;
-    `, { replacements: { schoolId: req.user.school_id } }).catch(() => [[]]);
+        AND s.is_deleted = false
+        AND (:statusFilter IS NULL OR cp.status = :statusFilter)
+        AND (
+          :search = '%%'
+          OR cp.cheque_number ILIKE :search
+          OR cp.bank_name ILIKE :search
+          OR s.admission_no ILIKE :search
+          OR CONCAT(s.first_name, ' ', s.last_name) ILIKE :search
+        )
+      ORDER BY
+        CASE WHEN cp.status = 'pending' THEN 0 ELSE 1 END,
+        cp.created_at DESC;
+    `, {
+      replacements: {
+        schoolId: req.user.school_id,
+        statusFilter,
+        search,
+      },
+    }).catch(() => [[]]);
     res.ok({ cheques }, 'Cheque register loaded.');
   } catch (err) { next(err); }
 };
@@ -1708,53 +2061,182 @@ exports.getPendingCheques = async (req, res, next) => {
   return exports.getCheques(req, res, next);
 };
 
+async function findScopedChequeForUpdate(chequeId, schoolId, transaction) {
+  const [[row]] = await sequelize.query(`
+    SELECT
+      cp.id AS cheque_id,
+      cp.status AS cheque_status,
+      cp.payment_id,
+      fp.amount AS payment_amount,
+      fi.id AS invoice_id,
+      fi.amount_due AS invoice_amount_due,
+      fi.amount_paid AS invoice_amount_paid,
+      fi.late_fee_amount AS invoice_late_fee,
+      fi.concession_amount AS invoice_concession,
+      fi.status AS invoice_status,
+      fi.carry_from_invoice_id
+    FROM cheque_payments cp
+    JOIN fee_payments fp ON fp.id = cp.payment_id
+    JOIN fee_invoices fi ON fi.id = fp.invoice_id
+    JOIN enrollments e ON e.id = fi.enrollment_id
+    JOIN students s ON s.id = e.student_id
+    WHERE cp.id = :chequeId
+      AND s.school_id = :schoolId
+    LIMIT 1
+    FOR UPDATE OF cp;
+  `, {
+    replacements: { chequeId, schoolId },
+    transaction,
+  });
+  return row || null;
+}
+
 exports.clearCheque = async (req, res, next) => {
   try {
-    const [[cheque]] = await sequelize.query(`
-      UPDATE cheque_payments
-      SET status = 'cleared', clearance_date = :clearanceDate, cleared_by = :clearedBy, updated_at = NOW()
-      WHERE id = :id
-      RETURNING *;
-    `, {
-      replacements: {
-        id: req.params.id,
-        clearanceDate: req.body.clearance_date || new Date().toISOString().slice(0, 10),
-        clearedBy: req.user.id,
-      },
-    });
-    if (!cheque) return res.fail('Cheque not found.', [], 404);
-    await writeFinancialAudit(req, 'cheque_payments', cheque.id, 'status', 'cleared', 'Cheque cleared');
-    res.ok(cheque, 'Cheque marked as cleared.');
+    const clearanceDate = req.body.clearance_date || new Date().toISOString().slice(0, 10);
+    const schoolId = req.user.school_id;
 
-    invalidateCache(req.user.school_id, '/api/fees*');
-    invalidateCache(req.user.school_id, '/api/dashboard*');
-    invalidateCache(req.user.school_id, '/api/accountant*');
-  } catch (err) { next(err); }
+    const cheque = await sequelize.transaction(async (t) => {
+      const existing = await findScopedChequeForUpdate(req.params.id, schoolId, t);
+      if (!existing) {
+        throw Object.assign(new Error('Cheque not found.'), { status: 404 });
+      }
+      if (existing.cheque_status !== 'pending') {
+        throw Object.assign(
+          new Error(`Only pending cheques can be cleared (current status: ${existing.cheque_status}).`),
+          { status: 422 }
+        );
+      }
+
+      const [[updated]] = await sequelize.query(`
+        UPDATE cheque_payments
+        SET status = 'cleared',
+            clearance_date = :clearanceDate,
+            cleared_by = :clearedBy,
+            updated_at = NOW()
+        WHERE id = :id
+        RETURNING *;
+      `, {
+        replacements: {
+          id: existing.cheque_id,
+          clearanceDate,
+          clearedBy: req.user.id,
+        },
+        transaction: t,
+      });
+
+      return updated;
+    });
+
+    await writeFinancialAudit(req, 'cheque_payments', cheque.id, 'status', 'cleared', 'Cheque cleared');
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    invalidateCache(schoolId, '/api/accountant*');
+    invalidateCache(schoolId, '/api/student*');
+
+    res.ok(cheque, 'Cheque marked as cleared.');
+  } catch (err) {
+    if (err.status) return res.fail(err.message, [], err.status);
+    next(err);
+  }
 };
 
 exports.bounceCheque = async (req, res, next) => {
   try {
-    const [[cheque]] = await sequelize.query(`
-      UPDATE cheque_payments
-      SET status = 'bounced', bounce_reason = :reason, bounce_date = :bounceDate, bounce_charge = :bounceCharge, updated_at = NOW()
-      WHERE id = :id
-      RETURNING *;
-    `, {
-      replacements: {
-        id: req.params.id,
-        reason: req.body.bounce_reason || 'Cheque bounced',
-        bounceDate: req.body.bounce_date || new Date().toISOString().slice(0, 10),
-        bounceCharge: req.body.bounce_charge || 0,
-      },
-    });
-    if (!cheque) return res.fail('Cheque not found.', [], 404);
-    await writeFinancialAudit(req, 'cheque_payments', cheque.id, 'status', 'bounced', cheque.bounce_reason);
-    res.ok(cheque, 'Cheque marked as bounced.');
+    const bounceReason = String(req.body.bounce_reason || '').trim() || 'Cheque bounced';
+    const bounceDate = req.body.bounce_date || new Date().toISOString().slice(0, 10);
+    const bounceCharge = Math.max(0, toNumber(req.body.bounce_charge));
+    const schoolId = req.user.school_id;
 
-    invalidateCache(req.user.school_id, '/api/fees*');
-    invalidateCache(req.user.school_id, '/api/dashboard*');
-    invalidateCache(req.user.school_id, '/api/accountant*');
-  } catch (err) { next(err); }
+    const result = await sequelize.transaction(async (t) => {
+      const existing = await findScopedChequeForUpdate(req.params.id, schoolId, t);
+      if (!existing) {
+        throw Object.assign(new Error('Cheque not found.'), { status: 404 });
+      }
+      if (existing.cheque_status !== 'pending') {
+        throw Object.assign(
+          new Error(`Only pending cheques can be marked as bounced (current status: ${existing.cheque_status}).`),
+          { status: 422 }
+        );
+      }
+
+      const [[updatedCheque]] = await sequelize.query(`
+        UPDATE cheque_payments
+        SET status = 'bounced',
+            bounce_reason = :reason,
+            bounce_date = :bounceDate,
+            bounce_charge = :bounceCharge,
+            updated_at = NOW()
+        WHERE id = :id
+        RETURNING *;
+      `, {
+        replacements: {
+          id: existing.cheque_id,
+          reason: bounceReason,
+          bounceDate,
+          bounceCharge: bounceCharge.toFixed(2),
+        },
+        transaction: t,
+      });
+
+      // Reverse the cheque payment on the linked invoice and add optional bounce charge
+      const revertedPaid = Math.max(
+        0,
+        Number((toNumber(existing.invoice_amount_paid) - toNumber(existing.payment_amount)).toFixed(2))
+      );
+      const updatedLateFee = Number((toNumber(existing.invoice_late_fee) + bounceCharge).toFixed(2));
+      const netPayable = Number(
+        (toNumber(existing.invoice_amount_due) + updatedLateFee - toNumber(existing.invoice_concession)).toFixed(2)
+      );
+      const newBalance = Number((netPayable - revertedPaid).toFixed(2));
+      const newInvoiceStatus = newBalance <= 0 ? 'paid' : revertedPaid > 0 ? 'partial' : 'pending';
+
+      await sequelize.query(`
+        UPDATE fee_invoices
+        SET amount_paid = :revertedPaid,
+            late_fee_amount = :updatedLateFee,
+            status = :newInvoiceStatus,
+            paid_date = CASE WHEN :newInvoiceStatus = 'paid' THEN paid_date ELSE NULL END,
+            updated_at = NOW()
+        WHERE id = :invoiceId;
+      `, {
+        replacements: {
+          invoiceId: existing.invoice_id,
+          revertedPaid: revertedPaid.toFixed(2),
+          updatedLateFee: updatedLateFee.toFixed(2),
+          newInvoiceStatus,
+        },
+        transaction: t,
+      });
+
+      if (newInvoiceStatus !== 'paid' && existing.carry_from_invoice_id) {
+        await sequelize.query(`
+          UPDATE fee_invoices
+          SET status = 'carried_forward',
+              paid_date = NULL,
+              updated_at = NOW()
+          WHERE id = :originalId
+            AND status = 'paid';
+        `, {
+          replacements: { originalId: existing.carry_from_invoice_id },
+          transaction: t,
+        });
+      }
+
+      return { cheque: updatedCheque, revertedPaid, newInvoiceStatus };
+    });
+
+    await writeFinancialAudit(req, 'cheque_payments', result.cheque.id, 'status', 'bounced', bounceReason);
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/dashboard*');
+    invalidateCache(schoolId, '/api/accountant*');
+    invalidateCache(schoolId, '/api/student*');
+
+    res.ok(result.cheque, 'Cheque marked as bounced and invoice dues restored.');
+  } catch (err) {
+    if (err.status) return res.fail(err.message, [], err.status);
+    next(err);
+  }
 };
 
 exports.getUpiRequests = async (req, res, next) => {
@@ -1958,11 +2440,17 @@ exports.rejectUpiRequest = async (req, res, next) => {
 exports.getProfile = async (req, res, next) => {
   try {
     const [[profile]] = await sequelize.query(`
-      SELECT id, name, email, employee_id, department, designation, joining_date, phone
+      SELECT id, name, email, phone, profile_photo, role::text AS role,
+             employee_id, department, designation, joining_date,
+             last_login_at, last_password_change
       FROM users
-      WHERE id = :id
+      WHERE id = :id AND school_id = :schoolId AND is_deleted = false
       LIMIT 1;
-    `, { replacements: { id: req.user.id } });
+    `, { replacements: { id: req.user.id, schoolId: req.user.school_id } });
+
+    if (!profile) {
+      return res.fail('Accountant profile not found.', [], 404);
+    }
 
     res.ok({
       ...profile,
@@ -1994,26 +2482,47 @@ exports.getProfileActivity = async (req, res, next) => {
 exports.changePassword = async (req, res, next) => {
   try {
     const { current_password, new_password } = req.body;
-    const [[user]] = await sequelize.query(`
-      SELECT id, password_hash
-      FROM users
-      WHERE id = :id
-      LIMIT 1;
-    `, { replacements: { id: req.user.id } });
+    if (!current_password || !new_password || String(new_password).length < 8) {
+      return res.fail('Current password and a new password (min 8 characters) are required.', [], 422);
+    }
 
-    if (!user) return res.fail('User not found.', [], 404);
+    const [[user]] = await sequelize.query(`
+      SELECT id, school_id, password_hash
+      FROM users
+      WHERE id = :id AND school_id = :schoolId AND is_deleted = false
+      LIMIT 1;
+    `, { replacements: { id: req.user.id, schoolId: req.user.school_id } });
+
+    if (!user || !user.password_hash) return res.fail('User account not found.', [], 404);
 
     const matches = await bcrypt.compare(current_password, user.password_hash);
     if (!matches) return res.fail('Current password is incorrect.', [], 422);
 
+    if (current_password === new_password) {
+      return res.fail('New password must be different from your current password.', [], 422);
+    }
+
     const hash = await bcrypt.hash(new_password, 12);
     await sequelize.query(`
       UPDATE users
-      SET password_hash = :hash, force_password_change = false, updated_at = NOW()
+      SET password_hash = :hash,
+          force_password_change = false,
+          last_password_change = NOW(),
+          updated_at = NOW()
       WHERE id = :id;
     `, { replacements: { hash, id: req.user.id } });
 
-    await writeFinancialAudit(req, 'users', req.user.id, 'password_change', 'changed', 'Accountant changed password');
+    await writeAuditLog(sequelize, {
+      tableName: 'users',
+      recordId: req.user.id,
+      schoolId: user.school_id,
+      changes: [{ field: 'password_hash', oldValue: null, newValue: 'changed' }],
+      changedBy: req.user.id,
+      reason: 'Accountant changed password via profile settings',
+      ipAddress: req.ip,
+      deviceInfo: req.get('user-agent'),
+    });
+
     res.ok({}, 'Password changed successfully.');
   } catch (err) { next(err); }
 };

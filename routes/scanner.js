@@ -2,7 +2,7 @@
 
 const router = require('express').Router();
 const multer = require('multer');
-const { requirePermission } = require('../middlewares/checkPermission');
+const { requireAnyPermission } = require('../middlewares/checkPermission');
 const ctrl = require('../controllers/scannerController');
 
 const upload = multer({
@@ -20,8 +20,8 @@ const upload = multer({
   },
 });
 
-router.get('/devices', requirePermission('students.create'), ctrl.getDevices);
-router.post('/scan', requirePermission('students.create'), ctrl.scanDocument);
-router.post('/to-pdf', requirePermission('students.create'), upload.array('pages', 20), ctrl.imagesToPdf);
+router.get('/devices', requireAnyPermission(['students.create', 'students.edit']), ctrl.getDevices);
+router.post('/scan', requireAnyPermission(['students.create', 'students.edit']), ctrl.scanDocument);
+router.post('/to-pdf', requireAnyPermission(['students.create', 'students.edit']), upload.array('pages', 20), ctrl.imagesToPdf);
 
 module.exports = router;

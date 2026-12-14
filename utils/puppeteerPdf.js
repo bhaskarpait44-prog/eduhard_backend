@@ -1,13 +1,40 @@
+const fs = require('fs')
 const puppeteer = require('puppeteer')
+
+function resolveLaunchOptions() {
+  const baseArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+  const envPath = process.env.PUPPETEER_EXECUTABLE_PATH || process.env.CHROME_PATH
+  if (envPath && fs.existsSync(envPath)) {
+    return { headless: true, executablePath: envPath, args: baseArgs }
+  }
+
+  try {
+    const bundledPath = typeof puppeteer.executablePath === 'function' ? puppeteer.executablePath() : null
+    if (bundledPath && fs.existsSync(bundledPath)) {
+      return { headless: true, args: baseArgs }
+    }
+  } catch (_) {
+    // Fallback to installed system Chrome/Edge below
+  }
+
+  const systemCandidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]
+  const found = systemCandidates.find((candidate) => fs.existsSync(candidate))
+  return found ? { headless: true, executablePath: found, args: baseArgs } : { headless: true, args: baseArgs }
+}
 
 async function renderPdf(html) {
   let browser
   try {
     console.log('[Puppeteer] Launching browser...')
-    browser = await puppeteer.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-    })
+    browser = await puppeteer.launch(resolveLaunchOptions())
     const page = await browser.newPage()
     
     // Mitigate SSRF: intercept and block requests to internal/private IP ranges
@@ -50,7 +77,7 @@ async function renderPdf(html) {
     })
     
     console.log(`[Puppeteer] PDF generated successfully (${pdf.length} bytes)`)
-    return pdf
+    return Buffer.from(pdf)
   } catch (err) {
     console.error('[Puppeteer Error]', err)
     throw err
@@ -80,10 +107,7 @@ async function convertWebPToPng(filePath) {
       throw new Error('Invalid file path: access denied');
     }
 
-    browser = await puppeteer.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
+    browser = await puppeteer.launch(resolveLaunchOptions());
     const page = await browser.newPage();
     
     // Use file:// protocol for local files

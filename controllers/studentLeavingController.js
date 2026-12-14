@@ -4,6 +4,7 @@ const PDFDocument = require('pdfkit');
 const sequelize = require('../config/database');
 const { acquireLockWithRetry, releaseLock } = require('../utils/lock');
 const { invalidateCache } = require('../middlewares/cache');
+const { syncInvoicesForEnrollment } = require('../utils/feeManager');
 
 async function getSessionMeta(sessionId, schoolId) {
   const [[session]] = await sequelize.query(`
@@ -681,6 +682,7 @@ exports.readmitStudent = async (req, res, next) => {
         LIMIT 1;
       `, { replacements: { id, session_id }, transaction: t });
 
+      let activeEnrollmentId = null;
       if (existingEnrollment) {
         await sequelize.query(`
           UPDATE enrollments
@@ -703,20 +705,27 @@ exports.readmitStudent = async (req, res, next) => {
           joined_date: joined_date || new Date().toISOString().split('T')[0],
           prevId: lastEnrollment ? lastEnrollment.id : null
         }, transaction: t });
+        activeEnrollmentId = existingEnrollment.id;
       } else {
-        await sequelize.query(`
+        const [[rejoinedEnrollment]] = await sequelize.query(`
           INSERT INTO enrollments (
             student_id, session_id, class_id, section_id, roll_number, 
             joined_date, joining_type, status, previous_enrollment_id, created_at, updated_at
           ) VALUES (
             :id, :session_id, :class_id, :section_id, :roll_number, 
             :joined_date, 'rejoined', 'active', :prevId, NOW(), NOW()
-          );
+          )
+          RETURNING id;
         `, { replacements: { 
           id, session_id, class_id, section_id, roll_number, 
           joined_date: joined_date || new Date().toISOString().split('T')[0],
           prevId: lastEnrollment ? lastEnrollment.id : null
         }, transaction: t });
+        activeEnrollmentId = rejoinedEnrollment?.id || null;
+      }
+
+      if (activeEnrollmentId) {
+        await syncInvoicesForEnrollment(activeEnrollmentId, { transaction: t });
       }
 
       const oldStatus = student.status || 'left';
@@ -751,6 +760,8 @@ exports.readmitStudent = async (req, res, next) => {
     // Invalidate caches
     invalidateCache(schoolId, '/api/students*');
     invalidateCache(schoolId, '/api/enrollments*');
+    invalidateCache(schoolId, '/api/fees*');
+    invalidateCache(schoolId, '/api/accountant*');
     invalidateCache(schoolId, '/api/dashboard*');
 
     res.ok({}, 'Student re-admitted successfully.');

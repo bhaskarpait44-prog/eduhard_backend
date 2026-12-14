@@ -5,6 +5,7 @@ const { body } = require('express-validator');
 
 const validate = require('../middlewares/validate');
 const ctrl = require('../controllers/feeController');
+const accountantCtrl = require('../controllers/accountantController');
 const { requirePermission } = require('../middlewares/checkPermission');
 
 // ─────────────────────────────────────────────
@@ -36,6 +37,12 @@ router.post('/structure',
   ],
   validate,
   ctrl.createStructure
+);
+
+// Update fee structure
+router.patch('/structure/:id',
+  requirePermission('fees.edit'),
+  accountantCtrl.updateFeeStructure
 );
 
 // Delete fee structure

@@ -1,19 +1,36 @@
 'use strict';
 
 const sequelize = require('../config/database');
+const { recordLibraryAudit } = require('../utils/libraryReservationHelper');
+const { diffFields } = require('../utils/writeAuditLog');
+
+const normalizeIsbn = (raw) => {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const cleaned = String(raw).replace(/[\s-]+/g, '').trim();
+  return cleaned || null;
+};
 
 exports.getBooks = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
     const { page = 1, limit = 20, search, category, availability } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
+    const offset = (pageNum - 1) * limitNum;
 
     let whereClause = 'WHERE school_id = :schoolId AND is_deleted = false';
-    const replacements = { schoolId, limit: parseInt(limit), offset: parseInt(offset) };
+    const replacements = { schoolId, limit: limitNum, offset };
 
-    if (search) {
-      whereClause += ` AND (title ILIKE :search OR author ILIKE :search OR isbn ILIKE :search)`;
-      replacements.search = `%${search}%`;
+    const cleanSearch = typeof search === 'string' ? search.trim() : '';
+    if (cleanSearch) {
+      whereClause += ` AND (
+        title ILIKE :search
+        OR author ILIKE :search
+        OR COALESCE(isbn, '') ILIKE :search
+        OR COALESCE(publisher, '') ILIKE :search
+        OR COALESCE(shelf_location, '') ILIKE :search
+      )`;
+      replacements.search = `%${cleanSearch}%`;
     }
 
     if (category) {
@@ -42,8 +59,8 @@ exports.getBooks = async (req, res, next) => {
     res.ok({
       books,
       total: count,
-      page: parseInt(page),
-      totalPages: Math.ceil(count / limit)
+      page: pageNum,
+      totalPages: Math.max(Math.ceil(count / limitNum), 1)
     });
   } catch (err) { next(err); }
 };
@@ -65,15 +82,22 @@ exports.getBook = async (req, res, next) => {
       SELECT li.*, 
              CASE 
                WHEN li.borrower_type = 'student' THEN CONCAT(s.first_name, ' ', s.last_name)
+               WHEN li.borrower_type = 'teacher' THEN CONCAT(t.first_name, ' ', t.last_name)
                ELSE u.name 
-             END AS borrower_name
+             END AS borrower_name,
+             CASE
+               WHEN li.borrower_type = 'student' THEN s.admission_no
+               WHEN li.borrower_type = 'teacher' THEN t.email
+               ELSE u.email
+             END AS borrower_identifier
       FROM library_issues li
       LEFT JOIN students s ON s.id = li.borrower_id AND li.borrower_type = 'student'
+      LEFT JOIN teachers t ON t.id = li.borrower_id AND li.borrower_type = 'teacher'
       LEFT JOIN users u ON u.id = li.borrower_id AND li.borrower_type = 'staff'
-      WHERE li.book_id = :id AND li.status = 'issued'
+      WHERE li.book_id = :id AND li.school_id = :schoolId AND li.status != 'returned'
       ORDER BY li.issue_date DESC
-      LIMIT 5
-    `, { replacements: { id } });
+      LIMIT 10
+    `, { replacements: { id, schoolId } });
 
     book.issues = recentIssues;
 
@@ -86,13 +110,24 @@ exports.createBook = async (req, res, next) => {
     const schoolId = req.user.school_id;
     const { title, author, publisher, isbn, category, total_copies, shelf_location, publication_year, description, digital_url, cover_image_url } = req.body;
 
-    if (isbn) {
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    const cleanAuthor = typeof author === 'string' ? author.trim() : '';
+    const cleanIsbn = normalizeIsbn(isbn);
+    const copies = parseInt(total_copies, 10);
+
+    if (!cleanTitle) return res.fail('Book title is required.', [], 422);
+    if (!cleanAuthor) return res.fail('Author is required.', [], 422);
+    if (Number.isNaN(copies) || copies < 0) return res.fail('Total copies must be 0 or greater.', [], 422);
+
+    if (cleanIsbn) {
       const [[existing]] = await sequelize.query(`
-        SELECT id FROM library_books WHERE school_id = :schoolId AND isbn = :isbn AND is_deleted = false LIMIT 1
-      `, { replacements: { schoolId, isbn: String(isbn).trim() } });
+        SELECT id FROM library_books
+        WHERE school_id = :schoolId AND REPLACE(REPLACE(COALESCE(isbn, ''), '-', ''), ' ', '') = :isbn AND is_deleted = false
+        LIMIT 1
+      `, { replacements: { schoolId, isbn: cleanIsbn } });
 
       if (existing) {
-        return res.fail(`A book with ISBN ${isbn} already exists in this school catalog.`, [], 409);
+        return res.fail(`A book with ISBN ${cleanIsbn} already exists in this school catalog.`, [], 409);
       }
     }
 
@@ -108,18 +143,25 @@ exports.createBook = async (req, res, next) => {
       ) RETURNING *
     `, { replacements: { 
       schoolId, 
-      title: title || 'Unknown Title', 
-      author: author || 'Unknown Author', 
-      publisher: publisher || null, 
-      isbn: isbn || null, 
+      title: cleanTitle, 
+      author: cleanAuthor, 
+      publisher: typeof publisher === 'string' && publisher.trim() ? publisher.trim() : null, 
+      isbn: cleanIsbn, 
       category: category || 'other', 
-      total_copies: parseInt(total_copies, 10) || 0, 
-      shelf_location: shelf_location || null, 
+      total_copies: copies, 
+      shelf_location: typeof shelf_location === 'string' && shelf_location.trim() ? shelf_location.trim() : null, 
       publication_year: parseInt(publication_year, 10) || null, 
-      description: description || null, 
-      digital_url: digital_url || null, 
-      cover_image_url: cover_image_url || null
+      description: typeof description === 'string' && description.trim() ? description.trim() : null, 
+      digital_url: typeof digital_url === 'string' && digital_url.trim() ? digital_url.trim() : null, 
+      cover_image_url: typeof cover_image_url === 'string' && cover_image_url.trim() ? cover_image_url.trim() : null
     } });
+
+    await recordLibraryAudit(req, {
+      tableName: 'library_books',
+      recordId: book[0].id,
+      changes: { field: 'created', oldValue: null, newValue: `${book[0].title} (${copies} copies)` },
+      reason: 'Added new book to library catalog',
+    });
 
     res.ok(book[0], 'Book added to catalog.', 201);
   } catch (err) { next(err); }
@@ -138,17 +180,29 @@ exports.updateBook = async (req, res, next) => {
     if (books.length === 0) return res.fail('Book not found', [], 404);
     const book = books[0];
 
-    if (isbn && String(isbn).trim() !== String(book.isbn || '')) {
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    const cleanAuthor = typeof author === 'string' ? author.trim() : '';
+    const cleanIsbn = normalizeIsbn(isbn);
+    const requestedTotal = parseInt(total_copies, 10);
+
+    if (!cleanTitle) return res.fail('Book title is required.', [], 422);
+    if (!cleanAuthor) return res.fail('Author is required.', [], 422);
+    if (Number.isNaN(requestedTotal) || requestedTotal < 0) {
+      return res.fail('Total copies must be 0 or greater.', [], 422);
+    }
+
+    if (cleanIsbn && cleanIsbn !== normalizeIsbn(book.isbn)) {
       const [[existing]] = await sequelize.query(`
-        SELECT id FROM library_books WHERE school_id = :schoolId AND isbn = :isbn AND is_deleted = false AND id != :id LIMIT 1
-      `, { replacements: { schoolId, isbn: String(isbn).trim(), id } });
+        SELECT id FROM library_books
+        WHERE school_id = :schoolId AND REPLACE(REPLACE(COALESCE(isbn, ''), '-', ''), ' ', '') = :isbn AND is_deleted = false AND id != :id
+        LIMIT 1
+      `, { replacements: { schoolId, isbn: cleanIsbn, id } });
 
       if (existing) {
-        return res.fail(`Another book with ISBN ${isbn} already exists in this school catalog.`, [], 409);
+        return res.fail(`Another book with ISBN ${cleanIsbn} already exists in this school catalog.`, [], 409);
       }
     }
 
-    const requestedTotal = parseInt(total_copies, 10) || 0;
     const diff = requestedTotal - book.total_copies;
     const newAvailable = book.available_copies + diff;
 
@@ -168,19 +222,29 @@ exports.updateBook = async (req, res, next) => {
       RETURNING *
     `, { replacements: { 
       id, schoolId, 
-      title: title || book.title, 
-      author: author || book.author, 
-      publisher: publisher || null, 
-      isbn: isbn || null, 
+      title: cleanTitle, 
+      author: cleanAuthor, 
+      publisher: typeof publisher === 'string' && publisher.trim() ? publisher.trim() : null, 
+      isbn: cleanIsbn, 
       category: category || book.category, 
       total_copies: requestedTotal, 
       available_copies: newAvailable,
-      shelf_location: shelf_location || null, 
+      shelf_location: typeof shelf_location === 'string' && shelf_location.trim() ? shelf_location.trim() : null, 
       publication_year: parseInt(publication_year, 10) || null, 
-      description: description || null, 
-      digital_url: digital_url || null, 
-      cover_image_url: cover_image_url || null
+      description: typeof description === 'string' && description.trim() ? description.trim() : null, 
+      digital_url: typeof digital_url === 'string' && digital_url.trim() ? digital_url.trim() : null, 
+      cover_image_url: typeof cover_image_url === 'string' && cover_image_url.trim() ? cover_image_url.trim() : null
     } });
+
+    const changes = diffFields(book, updatedBook[0], ['title', 'author', 'isbn', 'category', 'total_copies', 'available_copies', 'shelf_location']);
+    if (changes.length > 0) {
+      await recordLibraryAudit(req, {
+        tableName: 'library_books',
+        recordId: updatedBook[0].id,
+        changes,
+        reason: 'Updated library book details',
+      });
+    }
 
     res.ok(updatedBook[0], 'Book updated.');
   } catch (err) { next(err); }
@@ -191,6 +255,16 @@ exports.deleteBook = async (req, res, next) => {
     const { id } = req.params;
     const schoolId = req.user.school_id;
 
+    const [[activeCheck]] = await sequelize.query(`
+      SELECT COUNT(*)::int AS active_count
+      FROM library_issues
+      WHERE book_id = :id AND school_id = :schoolId AND status != 'returned'
+    `, { replacements: { id, schoolId } });
+
+    if (activeCheck && activeCheck.active_count > 0) {
+      return res.fail(`Cannot delete this book while ${activeCheck.active_count} copy/copies are currently issued.`, [], 400);
+    }
+
     const [result] = await sequelize.query(`
       UPDATE library_books SET is_deleted = true, updated_at = NOW()
       WHERE id = :id AND school_id = :schoolId AND is_deleted = false
@@ -199,7 +273,72 @@ exports.deleteBook = async (req, res, next) => {
 
     if (result.length === 0) return res.fail('Book not found', [], 404);
 
+    await recordLibraryAudit(req, {
+      tableName: 'library_books',
+      recordId: parseInt(id, 10),
+      changes: { field: 'is_deleted', oldValue: false, newValue: true },
+      reason: 'Soft-deleted book from library catalog',
+    });
+
     res.ok(null, 'Book deleted from catalog.');
+  } catch (err) { next(err); }
+};
+
+exports.searchBorrowers = async (req, res, next) => {
+  try {
+    const schoolId = req.user.school_id;
+    const type = req.query.type === 'staff' ? 'staff' : 'student';
+    const cleanSearch = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const limitNum = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 50);
+
+    if (cleanSearch.length < 2) {
+      return res.ok({ borrowers: [] });
+    }
+
+    const pattern = `%${cleanSearch}%`;
+
+    if (type === 'student') {
+      const [students] = await sequelize.query(`
+        SELECT id, CONCAT(first_name, ' ', last_name) AS name, admission_no AS identifier
+        FROM students
+        WHERE school_id = :schoolId AND is_deleted = false AND is_active = true
+          AND (
+            first_name ILIKE :pattern
+            OR last_name ILIKE :pattern
+            OR CONCAT(first_name, ' ', last_name) ILIKE :pattern
+            OR admission_no ILIKE :pattern
+          )
+        ORDER BY first_name ASC, last_name ASC
+        LIMIT :limit
+      `, { replacements: { schoolId, pattern, limit: limitNum } });
+
+      return res.ok({
+        borrowers: students.map((s) => ({
+          id: s.id,
+          name: s.name,
+          role: 'student',
+          borrower_type: 'student',
+          identifier: s.identifier,
+        })),
+      });
+    }
+
+    const [staff] = await sequelize.query(`
+      SELECT id, name, role::text AS role, email AS identifier, 'staff' AS borrower_type
+      FROM users
+      WHERE school_id = :schoolId AND is_deleted = false AND is_active = true
+        AND role IN ('admin', 'accountant', 'librarian', 'receptionist', 'staff')
+        AND (name ILIKE :pattern OR email ILIKE :pattern OR COALESCE(employee_id, '') ILIKE :pattern)
+      UNION ALL
+      SELECT id, CONCAT(first_name, ' ', last_name) AS name, 'teacher' AS role, email AS identifier, 'teacher' AS borrower_type
+      FROM teachers
+      WHERE school_id = :schoolId AND is_deleted = false AND is_active = true
+        AND (first_name ILIKE :pattern OR last_name ILIKE :pattern OR CONCAT(first_name, ' ', last_name) ILIKE :pattern OR email ILIKE :pattern)
+      ORDER BY name ASC
+      LIMIT :limit
+    `, { replacements: { schoolId, pattern, limit: limitNum } });
+
+    return res.ok({ borrowers: staff });
   } catch (err) { next(err); }
 };
 
@@ -375,7 +514,7 @@ exports.lookupISBN = async (req, res, next) => {
     const [[localBook]] = await sequelize.query(`
       SELECT title, author, publisher, publication_year, cover_image_url, description, category
       FROM library_books
-      WHERE school_id = :schoolId AND is_deleted = false AND isbn = :cleanIsbn
+      WHERE school_id = :schoolId AND is_deleted = false AND REPLACE(REPLACE(COALESCE(isbn, ''), '-', ''), ' ', '') = :cleanIsbn
       LIMIT 1
     `, { replacements: { schoolId: req.user.school_id, cleanIsbn } });
 

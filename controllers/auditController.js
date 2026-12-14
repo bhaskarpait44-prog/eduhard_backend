@@ -12,25 +12,27 @@ exports.getLogs = async (req, res, next) => {
       admin_id,
       table_name,
       record_id,
+      search,
       export: isExport = 'false',
     } = req.query;
 
-    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
-    let limitNum = Math.max(parseInt(limit, 10) || 30, 1);
-    const offset = isExport === 'true' ? 0 : (pageNum - 1) * limitNum;
+    const exporting = isExport === 'true';
+    const pageNum = exporting ? 1 : Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = exporting ? 5000 : Math.min(Math.max(parseInt(limit, 10) || 30, 1), 100);
+    const offset = exporting ? 0 : (pageNum - 1) * limitNum;
 
-    // If exporting, set a large but safe limit
-    if (isExport === 'true') {
-      limitNum = 5000;
-    }
+    const adminIdNum = admin_id ? parseInt(admin_id, 10) : null;
+    const recordIdNum = record_id ? parseInt(record_id, 10) : null;
+    const cleanSearch = typeof search === 'string' && search.trim() ? search.trim() : null;
 
     const replacements = {
       schoolId: req.user.school_id,
       from: from || null,
       to: to || null,
-      admin_id: admin_id || null,
-      table_name: table_name || null,
-      record_id: record_id || null,
+      admin_id: Number.isInteger(adminIdNum) ? adminIdNum : null,
+      table_name: table_name ? String(table_name).trim() : null,
+      record_id: Number.isInteger(recordIdNum) ? recordIdNum : null,
+      searchPattern: cleanSearch ? `%${cleanSearch}%` : null,
       limit: limitNum,
       offset,
     };
@@ -42,11 +44,22 @@ exports.getLogs = async (req, res, next) => {
       AND (:admin_id IS NULL OR al.changed_by = CAST(:admin_id AS INTEGER))
       AND (:table_name IS NULL OR al.table_name = :table_name)
       AND (:record_id IS NULL OR al.record_id = CAST(:record_id AS INTEGER))
+      AND (
+        :searchPattern IS NULL
+        OR al.table_name ILIKE :searchPattern
+        OR al.field_name ILIKE :searchPattern
+        OR COALESCE(al.old_value, '') ILIKE :searchPattern
+        OR COALESCE(al.new_value, '') ILIKE :searchPattern
+        OR COALESCE(al.reason, '') ILIKE :searchPattern
+        OR COALESCE(u.name, '') ILIKE :searchPattern
+        OR COALESCE(u.email, '') ILIKE :searchPattern
+      )
     `;
 
     const [[{ total }]] = await sequelize.query(`
       SELECT COUNT(*)::int AS total
       FROM audit_logs al
+      LEFT JOIN users u ON u.id = al.changed_by
       WHERE ${whereClause};
     `, { replacements });
 
@@ -64,7 +77,8 @@ exports.getLogs = async (req, res, next) => {
         al.changed_by,
         al.created_at,
         u.name AS changed_by_name,
-        u.email AS changed_by_email
+        u.email AS changed_by_email,
+        u.role::text AS changed_by_role
       FROM audit_logs al
       LEFT JOIN users u ON u.id = al.changed_by
       WHERE ${whereClause}
@@ -93,7 +107,8 @@ exports.getDetail = async (req, res, next) => {
       SELECT
         al.*,
         u.name AS changed_by_name,
-        u.email AS changed_by_email
+        u.email AS changed_by_email,
+        u.role::text AS changed_by_role
       FROM audit_logs al
       LEFT JOIN users u ON u.id = al.changed_by
       WHERE al.id = :id
@@ -108,19 +123,13 @@ exports.getDetail = async (req, res, next) => {
 
 exports.getAdmins = async (req, res, next) => {
   try {
+    // audit_logs.changed_by maps strictly to users.id (never teachers.id, which would collide on numeric IDs)
     const [users] = await sequelize.query(`
-      WITH admin_list AS (
-        SELECT id, name, email, role::text, school_id, is_active
-        FROM users
-        WHERE role IN ('admin', 'super_admin', 'accountant', 'staff', 'librarian', 'receptionist')
-        UNION ALL
-        SELECT id, CONCAT(first_name, ' ', last_name) AS name, email, 'teacher' AS role, school_id, is_active
-        FROM teachers
-      )
-      SELECT id, name, email, role
-      FROM admin_list
+      SELECT id, name, email, role::text AS role
+      FROM users
       WHERE school_id = :schoolId
-        AND is_active = true
+        AND is_deleted = false
+        AND role IN ('admin', 'super_admin', 'accountant', 'staff', 'librarian', 'receptionist')
       ORDER BY name ASC;
     `, { replacements: { schoolId: req.user.school_id } });
 
@@ -128,10 +137,25 @@ exports.getAdmins = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+exports.getTables = async (req, res, next) => {
+  try {
+    const [tables] = await sequelize.query(`
+      SELECT table_name, COUNT(*)::int AS count
+      FROM audit_logs
+      WHERE school_id = :schoolId
+      GROUP BY table_name
+      ORDER BY count DESC, table_name ASC;
+    `, { replacements: { schoolId: req.user.school_id } });
+
+    res.ok({ tables });
+  } catch (err) { next(err); }
+};
+
 exports.getHistory = async (req, res, next) => {
   try {
     const { table, record_id } = req.params;
-    const { limit = 50, offset = 0 } = req.query;
+    const limitNum = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+    const offsetNum = Math.max(parseInt(req.query.offset, 10) || 0, 0);
     const schoolId = req.user.school_id;
 
     const [logs] = await sequelize.query(`
@@ -141,9 +165,9 @@ exports.getHistory = async (req, res, next) => {
       LEFT JOIN users u ON u.id = al.changed_by
       WHERE al.table_name = :table AND al.record_id = :record_id
         AND al.school_id = :schoolId
-      ORDER BY al.created_at DESC
+      ORDER BY al.created_at DESC, al.id DESC
       LIMIT :limit OFFSET :offset;
-    `, { replacements: { table, record_id, schoolId, limit: parseInt(limit), offset: parseInt(offset) } });
+    `, { replacements: { table, record_id, schoolId, limit: limitNum, offset: offsetNum } });
 
     res.ok({ table, record_id, total: logs.length, logs }, `${logs.length} audit log(s) retrieved.`);
   } catch (err) { next(err); }
@@ -155,7 +179,7 @@ exports.getByAdmin = async (req, res, next) => {
     const { from, to, page = 1, limit = 50 } = req.query;
 
     const pageNum = Math.max(parseInt(page, 10) || 1, 1);
-    const limitNum = Math.max(parseInt(limit, 10) || 50, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
     const offset = (pageNum - 1) * limitNum;
     const schoolId = req.user.school_id;
 
@@ -191,10 +215,19 @@ exports.getByAdmin = async (req, res, next) => {
       LIMIT :limit OFFSET :offset;
     `, { replacements });
 
+    const [breakdown] = await sequelize.query(`
+      SELECT al.table_name, COUNT(*)::int AS count
+      FROM audit_logs al
+      WHERE ${whereClause}
+      GROUP BY al.table_name
+      ORDER BY count DESC, al.table_name ASC;
+    `, { replacements });
+
     res.ok({
       admin_id,
       logs,
       total,
+      breakdown,
       meta: {
         page: pageNum,
         perPage: limitNum,

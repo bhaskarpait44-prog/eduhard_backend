@@ -214,6 +214,24 @@ exports.createNotice = async (req, res, next) => {
        role = 'admin'; // Fallback to admin for system-posted notices if needed
     }
 
+    // Validate school ownership of targeted class / student when specified
+    const parsedTargetClassId = parseInt(target_class_id, 10) || null;
+    const parsedTargetStudentId = parseInt(target_student_id, 10) || null;
+    if (!isSchoolWide && parsedTargetClassId) {
+      const [[classCheck]] = await sequelize.query(
+        `SELECT id FROM classes WHERE id = :id AND school_id = :schoolId AND COALESCE(is_deleted, false) = false LIMIT 1;`,
+        { replacements: { id: parsedTargetClassId, schoolId } }
+      );
+      if (!classCheck) return res.fail('Selected class not found.', [], 404);
+    }
+    if (!isSchoolWide && parsedTargetStudentId) {
+      const [[studentCheck]] = await sequelize.query(
+        `SELECT id FROM students WHERE id = :id AND school_id = :schoolId AND is_deleted = false LIMIT 1;`,
+        { replacements: { id: parsedTargetStudentId, schoolId } }
+      );
+      if (!studentCheck) return res.fail('Selected student not found.', [], 404);
+    }
+
     // Scope guard: teachers can only target classes/sections they are assigned to
     if (req.user.role === 'teacher') {
       const resolvedClassId  = parseInt(target_class_id)  || null;
@@ -708,10 +726,15 @@ exports.listAccountantPortalNotices = async (req, res, next) => {
           n.target_student_id, n.target_teacher_id, n.target_subject_id, n.priority::text AS priority,
           n.expires_at, n.attachment_path, n.is_deleted, n.created_at, n.updated_at,
           COALESCE(u.name, CONCAT(t.first_name, ' ', t.last_name)) as posted_by_name,
+          c.name AS class_name,
+          NULLIF(TRIM(CONCAT(st.first_name, ' ', st.last_name)), '') AS target_student_name,
+          st.admission_no AS target_student_adm_no,
           'unified' as source
         FROM notices n
         LEFT JOIN users u ON u.id = n.posted_by_user_id
         LEFT JOIN teachers t ON t.email = u.email AND n.posted_by_role = 'teacher'
+        LEFT JOIN classes c ON c.id = n.target_class_id
+        LEFT JOIN students st ON st.id = n.target_student_id AND st.school_id = :schoolId
         WHERE n.school_id = :schoolId AND n.is_deleted = false
           AND (n.expires_at IS NULL OR n.expires_at > NOW())
 
@@ -737,6 +760,9 @@ exports.listAccountantPortalNotices = async (req, res, next) => {
           tn.expiry_date as expires_at, tn.attachment_path, false as is_deleted,
           tn.publish_date as created_at, tn.updated_at,
           COALESCE(CONCAT(t.first_name, ' ', t.last_name), 'School') as posted_by_name,
+          NULL AS class_name,
+          NULL AS target_student_name,
+          NULL AS target_student_adm_no,
           'teacher_notices' as source
         FROM teacher_notices tn
         LEFT JOIN teachers t ON t.id = tn.teacher_id
@@ -745,14 +771,22 @@ exports.listAccountantPortalNotices = async (req, res, next) => {
           AND t.school_id = :schoolId
       )
       SELECT n.*,
-             (CASE WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId) ELSE false END) as is_read
+             (CASE
+               WHEN n.source = 'unified' THEN (SELECT COUNT(*)::int FROM notice_reads nr WHERE nr.notice_id = n.id)
+               ELSE (SELECT COUNT(*)::int FROM teacher_notice_reads tnr WHERE tnr.notice_id = n.id)
+             END) AS read_count,
+             (CASE
+               WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId)
+               ELSE EXISTS(SELECT 1 FROM teacher_notice_reads tnr WHERE tnr.notice_id = n.id AND tnr.user_id = :userId)
+             END) as is_read
       FROM combined_notices n
       WHERE 
-        (n.is_school_wide = true OR
-         LOWER(n.audience::text) IN ('school_wide', 'all_students', 'whole_school', 'all_classes', 'everyone') OR
-         LOWER(n.audience::text) = 'accountants' OR
-         (n.posted_by_user_id = :userId AND n.posted_by_role = 'accountant'))
-        AND LOWER(n.audience::text) NOT IN ('student', 'specific_student')
+        (n.posted_by_user_id = :userId AND n.posted_by_role = 'accountant')
+        OR (
+          (n.is_school_wide = true OR
+           LOWER(n.audience::text) IN ('school_wide', 'all_students', 'whole_school', 'all_classes', 'everyone', 'accountants'))
+          AND LOWER(n.audience::text) NOT IN ('student', 'specific_student')
+        )
       ORDER BY n.created_at DESC
     `, { replacements: { userId, schoolId } });
 
@@ -811,7 +845,10 @@ exports.listReceptionistNotices = async (req, res, next) => {
           AND t.school_id = :schoolId
       )
       SELECT n.*,
-             (CASE WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId) ELSE false END) as is_read
+             (CASE
+               WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId)
+               ELSE EXISTS(SELECT 1 FROM teacher_notice_reads tnr WHERE tnr.notice_id = n.id AND tnr.user_id = :userId)
+             END) as is_read
       FROM combined_notices n
       WHERE 
         n.is_school_wide = true OR
@@ -874,12 +911,16 @@ exports.listLibrarianNotices = async (req, res, next) => {
           AND t.school_id = :schoolId
       )
       SELECT n.*,
-             (CASE WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId) ELSE false END) as is_read
+             (CASE
+               WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId)
+               ELSE EXISTS(SELECT 1 FROM teacher_notice_reads tnr WHERE tnr.notice_id = n.id AND tnr.user_id = :userId)
+             END) as is_read
       FROM combined_notices n
-      WHERE 
-        n.is_school_wide = true OR
-        LOWER(n.audience::text) IN ('school_wide', 'all_students', 'whole_school', 'all_classes', 'everyone') OR
-        LOWER(n.audience::text) = 'librarians'
+      WHERE
+        (n.is_school_wide = true OR
+         LOWER(n.audience::text) IN ('school_wide', 'all_students', 'whole_school', 'all_classes', 'everyone') OR
+         LOWER(n.audience::text) = 'librarians')
+        AND LOWER(n.audience::text) NOT IN ('student', 'specific_student')
       ORDER BY n.created_at DESC
     `, { replacements: { userId, schoolId } });
 
@@ -1375,7 +1416,10 @@ exports.listStaffNotices = async (req, res, next) => {
           AND (n.expires_at IS NULL OR n.expires_at > NOW())
       )
       SELECT n.*,
-             (CASE WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId) ELSE false END) as is_read
+             (CASE
+               WHEN n.source = 'unified' THEN EXISTS(SELECT 1 FROM notice_reads nr WHERE nr.notice_id = n.id AND nr.user_id = :userId)
+               ELSE EXISTS(SELECT 1 FROM teacher_notice_reads tnr WHERE tnr.notice_id = n.id AND tnr.user_id = :userId)
+             END) as is_read
       FROM combined_notices n
       WHERE 
         n.is_school_wide = true OR
@@ -1391,13 +1435,41 @@ exports.listStaffNotices = async (req, res, next) => {
 exports.markUserNoticeRead = async (req, res, next) => {
   try {
     const { id } = req.params;
+    const { source = 'unified' } = req.query;
     const userId = req.user.id;
+    const schoolId = req.user.school_id;
 
-    await sequelize.query(`
-      INSERT INTO notice_reads (notice_id, user_id, read_at)
-      VALUES (:id, :userId, NOW())
-      ON CONFLICT (notice_id, user_id) DO UPDATE SET read_at = NOW()
-    `, { replacements: { id, userId } });
+    if (source === 'teacher_notices') {
+      const [[exists]] = await sequelize.query(`
+        SELECT tn.id
+        FROM teacher_notices tn
+        JOIN teachers t ON t.id = tn.teacher_id
+        WHERE tn.id = :id AND t.school_id = :schoolId AND tn.is_active = true
+        LIMIT 1
+      `, { replacements: { id, schoolId } });
+
+      if (!exists) return res.fail('Notice not found.', [], 404);
+
+      await sequelize.query(`
+        INSERT INTO teacher_notice_reads (notice_id, user_id, read_at)
+        VALUES (:id, :userId, NOW())
+        ON CONFLICT (notice_id, user_id) DO UPDATE SET read_at = NOW()
+      `, { replacements: { id, userId } });
+    } else {
+      const [[exists]] = await sequelize.query(`
+        SELECT id FROM notices
+        WHERE id = :id AND school_id = :schoolId AND is_deleted = false
+        LIMIT 1
+      `, { replacements: { id, schoolId } });
+
+      if (!exists) return res.fail('Notice not found.', [], 404);
+
+      await sequelize.query(`
+        INSERT INTO notice_reads (notice_id, user_id, read_at)
+        VALUES (:id, :userId, NOW())
+        ON CONFLICT (notice_id, user_id) DO UPDATE SET read_at = NOW()
+      `, { replacements: { id, userId } });
+    }
 
     res.ok({ success: true, message: 'Notice marked as read' });
   } catch (err) { next(err); }

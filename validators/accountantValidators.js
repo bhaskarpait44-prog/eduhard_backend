@@ -9,12 +9,12 @@ const collectFeesRules = [
   body('amount').isDecimal({ gt: 0 }).withMessage('Amount must be greater than 0'),
   body('payment_mode').isIn(['cash', 'online', 'cheque', 'dd', 'upi']).withMessage('Invalid payment mode'),
   body('payment_date').isDate().withMessage('Invalid payment date'),
-  body('reference').optional({ nullable: true }).trim().isLength({ max: 200 }),
-  body('remarks').optional({ nullable: true }).trim().isLength({ max: 500 }),
-  body('bank_name').optional({ nullable: true }).trim(),
-  body('cheque_number').optional({ nullable: true }).trim(),
-  body('cheque_date').optional({ nullable: true }).isDate(),
-  body('upi_id').optional({ nullable: true }).trim().isLength({ max: 100 }),
+  body('reference').optional({ nullable: true, checkFalsy: true }).trim().isLength({ max: 200 }),
+  body('remarks').optional({ nullable: true, checkFalsy: true }).trim().isLength({ max: 500 }),
+  body('bank_name').optional({ nullable: true, checkFalsy: true }).trim(),
+  body('cheque_number').optional({ nullable: true, checkFalsy: true }).trim(),
+  body('cheque_date').optional({ nullable: true, checkFalsy: true }).isDate().withMessage('Invalid cheque date'),
+  body('upi_id').optional({ nullable: true, checkFalsy: true }).trim().isLength({ max: 100 }),
 ];
 
 const createNoticeRules = [
@@ -42,9 +42,52 @@ const feeStructureRules = [
   body('due_day').isInt({ min: 1, max: 28 }).withMessage('Due day must be between 1 and 28'),
 ];
 
+const carryForwardSingleRules = [
+  body('student_id').isInt({ min: 1 }).withMessage('Valid student ID is required'),
+  body('from_session_id').isInt({ min: 1 }).withMessage('Source session ID is required'),
+  body('to_session_id')
+    .isInt({ min: 1 }).withMessage('Target session ID is required')
+    .custom((value, { req }) => String(value) !== String(req.body.from_session_id))
+    .withMessage('Target session must differ from source session'),
+];
+
+const carryForwardBulkRules = [
+  body('student_ids').isArray({ min: 1 }).withMessage('At least one student must be selected'),
+  body('student_ids.*').isInt({ min: 1 }).withMessage('Invalid student ID in list'),
+  body('from_session_id').isInt({ min: 1 }).withMessage('Source session ID is required'),
+  body('to_session_id')
+    .isInt({ min: 1 }).withMessage('Target session ID is required')
+    .custom((value, { req }) => String(value) !== String(req.body.from_session_id))
+    .withMessage('Target session must differ from source session'),
+];
+
+const defaulterReminderRules = [
+  body('student_ids').isArray({ min: 1 }).withMessage('At least one student must be selected'),
+  body('student_ids.*').isInt({ min: 1 }).withMessage('Invalid student ID'),
+  body('type').optional({ nullable: true, checkFalsy: true }).isIn(['sms', 'whatsapp', 'letter']).withMessage('Invalid reminder channel'),
+  body('message').optional({ nullable: true, checkFalsy: true }).trim().isLength({ max: 1000 }),
+];
+
+const clearChequeRules = [
+  param('id').isInt({ min: 1 }).withMessage('Invalid cheque ID'),
+  body('clearance_date').optional({ nullable: true, checkFalsy: true }).isDate().withMessage('Invalid clearance date'),
+];
+
+const bounceChequeRules = [
+  param('id').isInt({ min: 1 }).withMessage('Invalid cheque ID'),
+  body('bounce_date').optional({ nullable: true, checkFalsy: true }).isDate().withMessage('Invalid bounce date'),
+  body('bounce_reason').optional({ nullable: true, checkFalsy: true }).trim().isLength({ max: 500 }),
+  body('bounce_charge').optional({ nullable: true, checkFalsy: true }).isDecimal({ min: 0 }).withMessage('Bounce charge must be 0 or more'),
+];
+
 module.exports = {
   collectFeesRules,
   createNoticeRules,
   applyConcessionRules,
   feeStructureRules,
+  carryForwardSingleRules,
+  carryForwardBulkRules,
+  defaulterReminderRules,
+  clearChequeRules,
+  bounceChequeRules,
 };

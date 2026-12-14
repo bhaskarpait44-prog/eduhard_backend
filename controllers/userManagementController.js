@@ -11,7 +11,7 @@ const { DEFAULT_ROLE_PERMISSIONS, PERMISSION_DEFINITIONS } = require('../utils/p
 
 const ADMIN_ROLES = ['admin'];
 const MANAGEABLE_USER_ROLES = ['admin', 'teacher', 'accountant', 'student', 'parent', 'staff', 'librarian', 'receptionist'];
-const USER_MANAGEMENT_ALLOWED_ROLES = ['admin', 'teacher', 'accountant', 'parent', 'staff', 'librarian', 'receptionist'];
+const USER_MANAGEMENT_ALLOWED_ROLES = ['admin', 'teacher', 'accountant', 'parent', 'librarian', 'receptionist'];
 const USER_ROLE_ENUM_NAME = 'enum_users_role';
 
 function parseId(uid) {
@@ -552,18 +552,23 @@ exports.update = async (req, res, next) => {
       }
     }
 
-    // Email uniqueness check if provided
-    if (updateData.email && String(updateData.email).toLowerCase() !== String(user.email).toLowerCase()) {
-      const normalizedEmail = String(updateData.email).trim().toLowerCase();
-      const [[exUser]] = await sequelize.query(
-        `SELECT id FROM users WHERE email = :email AND id != :currentId AND is_deleted = false LIMIT 1;`,
-        { replacements: { email: normalizedEmail, currentId: isTeacher ? -1 : id } }
-      );
-      const [[exTeacher]] = await sequelize.query(
-        `SELECT id FROM teachers WHERE email = :email AND id != :currentId AND is_deleted = false LIMIT 1;`,
-        { replacements: { email: normalizedEmail, currentId: isTeacher ? id : -1 } }
-      );
-      if (exUser || exTeacher) return res.fail('Email already in use by another account.', [], 409);
+    // Email uniqueness & non-empty check if provided
+    if (Object.prototype.hasOwnProperty.call(updateData, 'email')) {
+      const normalizedEmail = String(updateData.email || '').trim().toLowerCase();
+      if (!normalizedEmail) {
+        return res.fail('Email address cannot be empty.', [], 422);
+      }
+      if (normalizedEmail !== String(user.email || '').trim().toLowerCase()) {
+        const [[exUser]] = await sequelize.query(
+          `SELECT id FROM users WHERE LOWER(email) = :email AND id != :currentId AND is_deleted = false LIMIT 1;`,
+          { replacements: { email: normalizedEmail, currentId: isTeacher ? -1 : id } }
+        );
+        const [[exTeacher]] = await sequelize.query(
+          `SELECT id FROM teachers WHERE LOWER(email) = :email AND id != :currentId AND is_deleted = false LIMIT 1;`,
+          { replacements: { email: normalizedEmail, currentId: isTeacher ? id : -1 } }
+        );
+        if (exUser || exTeacher) return res.fail('Email already in use by another account.', [], 409);
+      }
       updateData.email = normalizedEmail;
     }
 
@@ -589,8 +594,25 @@ exports.update = async (req, res, next) => {
       { replacements: { ...updateData, id } }
     );
 
-    const changes = sets.map(k => ({ field: k, oldValue: user[k], newValue: updateData[k] }));
-    await audit(tableName, id, changes, req);
+    const changes = sets
+      .filter((k) => {
+        const formatVal = (v) => {
+          if (v === undefined || v === null || v === '') return '';
+          if (v instanceof Date) return v.toISOString().slice(0, 10);
+          return String(v);
+        };
+        return formatVal(user[k]) !== formatVal(updateData[k]);
+      })
+      .map((k) => ({
+        field: k,
+        oldValue: user[k],
+        newValue: updateData[k],
+        reason: typeof reason === 'string' && reason.trim() ? reason.trim() : null,
+      }));
+
+    if (changes.length > 0) {
+      await audit(tableName, id, changes, req);
+    }
 
     return res.ok({}, 'User updated successfully.');
   } catch (err) { next(err); }
@@ -804,20 +826,82 @@ exports.getUserAudit = async (req, res, next) => {
   try {
     const { id: uid } = req.params;
     const { type, id } = parseId(uid);
-    const tableName = type === 'teachers' || type === 'teacher' ? 'teachers' : 'users';
-    const { page = 1, limit = 30 } = req.query;
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const isTeacher = type === 'teachers' || type === 'teacher';
+    const tableName = isTeacher ? 'teachers' : 'users';
+    const schoolId = req.user.school_id;
+    const scope = req.query.scope === 'actions' ? 'actions' : 'target';
+    const pageNum = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const offset = (pageNum - 1) * limitNum;
+
+    const [[targetUser]] = await sequelize.query(
+      `SELECT id, email FROM ${tableName} WHERE id = :id AND school_id = :schoolId AND is_deleted = false LIMIT 1;`,
+      { replacements: { id, schoolId } }
+    );
+    if (!targetUser) return res.fail('User not found.', [], 404);
+
+    if (scope === 'actions') {
+      let actorUserId = isTeacher ? null : parseInt(id, 10);
+      if (isTeacher && targetUser.email) {
+        const [[linkedUser]] = await sequelize.query(
+          `SELECT id FROM users WHERE LOWER(email) = :email AND school_id = :schoolId AND is_deleted = false LIMIT 1;`,
+          { replacements: { email: targetUser.email.toLowerCase(), schoolId } }
+        );
+        actorUserId = linkedUser ? linkedUser.id : null;
+      }
+
+      if (!actorUserId) {
+        return res.ok({ logs: [], total: 0, page: pageNum, totalPages: 1, scope, userId: uid });
+      }
+
+      const [[{ total }]] = await sequelize.query(`
+        SELECT COUNT(*)::int AS total
+        FROM audit_logs al
+        WHERE al.school_id = :schoolId AND al.changed_by = :actorUserId;
+      `, { replacements: { schoolId, actorUserId } });
+
+      const [logs] = await sequelize.query(`
+        SELECT al.*, u.name AS changed_by_name, u.email AS changed_by_email
+        FROM audit_logs al
+        LEFT JOIN users u ON u.id = al.changed_by
+        WHERE al.school_id = :schoolId AND al.changed_by = :actorUserId
+        ORDER BY al.created_at DESC, al.id DESC
+        LIMIT :limit OFFSET :offset;
+      `, { replacements: { schoolId, actorUserId, limit: limitNum, offset } });
+
+      return res.ok({
+        logs,
+        total,
+        page: pageNum,
+        totalPages: Math.max(Math.ceil(total / limitNum), 1),
+        scope,
+        userId: uid,
+      });
+    }
+
+    const [[{ total }]] = await sequelize.query(`
+      SELECT COUNT(*)::int AS total
+      FROM audit_logs al
+      WHERE al.school_id = :schoolId AND al.record_id = :id AND al.table_name = :tableName;
+    `, { replacements: { schoolId, id, tableName } });
 
     const [logs] = await sequelize.query(`
-      SELECT al.*, u.name AS changed_by_name
+      SELECT al.*, u.name AS changed_by_name, u.email AS changed_by_email
       FROM audit_logs al
       LEFT JOIN users u ON u.id = al.changed_by
-      WHERE al.record_id = :id AND al.table_name = :tableName
-      ORDER BY al.created_at DESC
+      WHERE al.school_id = :schoolId AND al.record_id = :id AND al.table_name = :tableName
+      ORDER BY al.created_at DESC, al.id DESC
       LIMIT :limit OFFSET :offset;
-    `, { replacements: { id, tableName, limit: parseInt(limit), offset } });
+    `, { replacements: { schoolId, id, tableName, limit: limitNum, offset } });
 
-    return res.ok({ logs, userId: uid });
+    return res.ok({
+      logs,
+      total,
+      page: pageNum,
+      totalPages: Math.max(Math.ceil(total / limitNum), 1),
+      scope,
+      userId: uid,
+    });
   } catch (err) { next(err); }
 };
 
@@ -835,7 +919,7 @@ exports.downloadImportTemplate = async (req, res, next) => {
       { key: 'department',   label: 'Department',     example: 'Science'              },
       { key: 'designation',  label: 'Designation',    example: 'Senior Teacher'       },
     ],
-    valid_roles: ['admin', 'teacher', 'accountant', 'student', 'parent', 'staff', 'librarian', 'receptionist'],
+    valid_roles: ['admin', 'teacher', 'accountant', 'parent', 'librarian', 'receptionist'],
     notes: [
       'All fields marked * are required.',
       'Email must be unique across the system.',
@@ -881,7 +965,7 @@ exports.previewImport = async (req, res, next) => {
         }
       }
 
-      const validRoles = ['admin', 'teacher', 'accountant', 'student', 'parent', 'staff', 'librarian', 'receptionist'];
+      const validRoles = ['admin', 'teacher', 'accountant', 'parent', 'librarian', 'receptionist'];
       if (!row.role?.trim()) errors.push('Role is required');
       else if (!validRoles.includes(row.role.trim().toLowerCase())) {
         errors.push(`Invalid role. Must be one of: ${validRoles.join(', ')}`);

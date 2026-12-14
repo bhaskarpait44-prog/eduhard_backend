@@ -8,6 +8,8 @@ const profileVersioning = require('../utils/profileVersioning');
 const { generateStudentPassword } = require('../utils/studentCredentials');
 const { invalidateCache } = require('../middlewares/cache');
 const { getAttendancePercent } = require('../utils/attendanceCalculator');
+const { writeAuditLog } = require('../utils/writeAuditLog');
+const { syncInvoicesForEnrollment } = require('../utils/feeManager');
 const fs = require('fs');
 
 function cleanupUploadedFiles(req) {
@@ -82,9 +84,11 @@ exports.list = async (req, res, next) => {
       statusFilter = "AND s.status = 'graduated'";
     }
 
+    const cleanSearch = typeof search === 'string' ? search.trim() : '';
+
     const replacements = {
       schoolId,
-      search: `%${search}%`,
+      search: `%${cleanSearch}%`,
       class_id: class_id || null,
       section_id: section_id || null,
       session_id: session_id || null,
@@ -105,6 +109,8 @@ exports.list = async (req, res, next) => {
         OR p.phone ILIKE :search
         OR p.father_phone ILIKE :search
         OR p.mother_phone ILIKE :search
+        OR p.guardian_phone ILIKE :search
+        OR p.emergency_contact ILIKE :search
       )
       AND (
         (:class_id IS NULL AND :section_id IS NULL AND :session_id IS NULL)
@@ -147,6 +153,14 @@ exports.list = async (req, res, next) => {
         s.is_active,
         s.is_deleted,
         p.photo_path,
+        p.phone,
+        p.father_name,
+        p.father_phone,
+        p.mother_name,
+        p.mother_phone,
+        p.guardian_name,
+        p.guardian_phone,
+        p.emergency_contact,
         e.id AS enrollment_id,
         e.class_id,
         e.section_id,
@@ -208,6 +222,14 @@ exports.list = async (req, res, next) => {
         is_active: student.is_active,
         is_deleted: student.is_deleted,
         photo_path: student.photo_path,
+        phone: student.phone || null,
+        father_name: student.father_name || null,
+        father_phone: student.father_phone || null,
+        mother_name: student.mother_name || null,
+        mother_phone: student.mother_phone || null,
+        guardian_name: student.guardian_name || null,
+        guardian_phone: student.guardian_phone || null,
+        emergency_contact: student.emergency_contact || null,
         is_online,
         enrollment_id: student.enrollment_id || null,
         roll_number: student.roll_number || null,
@@ -340,7 +362,7 @@ exports.admit = async (req, res, next) => {
 
     // Prevent student email and parent email being identical
     const studentEmail = profile?.email?.trim().toLowerCase();
-    const parentEmailCheck = (profile?.parent_email || profile?.guardian_email || profile?.father_email || profile?.mother_email || profile?.email)?.trim().toLowerCase();
+    const parentEmailCheck = (profile?.parent_email || profile?.guardian_email || profile?.father_email || profile?.mother_email)?.trim().toLowerCase();
     if (studentEmail && parentEmailCheck && studentEmail === parentEmailCheck) {
       cleanupUploadedFiles(req);
       return res.fail('Student email and parent email cannot be the same address.', [], 422);
@@ -547,6 +569,21 @@ exports.admit = async (req, res, next) => {
           transaction  : t
         });
       }
+
+      // 7. Record admission in audit logs
+      await writeAuditLog(sequelize, {
+        tableName  : 'students',
+        recordId   : student.id,
+        schoolId,
+        changes    : [
+          { field: 'admission_no', oldValue: null, newValue: student.admission_no },
+          { field: 'status', oldValue: null, newValue: student.status || 'active' },
+        ],
+        changedBy  : req.user.id,
+        reason     : `Student admitted: ${student.first_name} ${student.last_name} (${student.admission_no})`,
+        ipAddress  : req.ip,
+        deviceInfo : req.headers['user-agent'],
+      }, t);
 
       return { student, parentAccountCreated, generatedParentPassword, parentEmail };
     });
@@ -1085,13 +1122,14 @@ exports.confirmAdmission = async (req, res, next) => {
             });
             const rollNumber = String((parseInt(maxRoll?.max_roll) || 0) + 1);
 
-            await sequelize.query(`
+            const [[importedEnrollment]] = await sequelize.query(`
               INSERT INTO enrollments
                 (student_id, session_id, class_id, section_id, stream, roll_number, joined_date,
                  joining_type, status, created_at, updated_at)
               VALUES
                 (:studentId, :sessionId, :classId, :sectionId, 'regular', :rollNumber, :joinedDate,
                  'new_admission', 'active', NOW(), NOW())
+              RETURNING id;
             `, {
               replacements: {
                 studentId: student.id,
@@ -1103,6 +1141,10 @@ exports.confirmAdmission = async (req, res, next) => {
               },
               transaction: t,
             });
+
+            if (importedEnrollment?.id) {
+              await syncInvoicesForEnrollment(importedEnrollment.id, { transaction: t });
+            }
           }
 
           await t.commit();
@@ -1979,6 +2021,68 @@ exports.getDocuments = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+exports.uploadPhoto = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const schoolId = req.user.school_id;
+
+    const [[student]] = await sequelize.query(`
+      SELECT s.id, sp.id AS profile_id, sp.photo_path AS old_photo_path
+      FROM students s
+      LEFT JOIN student_profiles sp ON sp.student_id = s.id AND sp.is_current = true
+      WHERE s.id = :id AND s.school_id = :schoolId AND s.is_deleted = false
+      LIMIT 1;
+    `, { replacements: { id, schoolId } });
+
+    if (!student) {
+      cleanupUploadedFiles(req);
+      return res.fail('Student not found.', [], 404);
+    }
+
+    if (!req.file) return res.fail('No photo uploaded.', [], 422);
+
+    const photoPath = req.file.path.replace(/\\/g, '/');
+
+    if (student.profile_id) {
+      await sequelize.query(`
+        UPDATE student_profiles
+        SET photo_path = :photoPath, updated_at = NOW()
+        WHERE id = :profileId;
+      `, { replacements: { photoPath, profileId: student.profile_id } });
+    } else {
+      await sequelize.query(`
+        INSERT INTO student_profiles (student_id, version_number, is_current, photo_path, created_at, updated_at)
+        VALUES (:id, 1, true, :photoPath, NOW(), NOW());
+      `, { replacements: { id, photoPath } });
+    }
+
+    if (student.old_photo_path && student.old_photo_path !== photoPath) {
+      try { fs.unlinkSync(student.old_photo_path); } catch (e) {}
+    }
+
+    invalidateCache(schoolId, '/api/students');
+    invalidateCache(schoolId, `/api/students/${id}`);
+
+    try {
+      await writeAuditLog(sequelize, {
+        tableName: 'student_profiles',
+        recordId: parseInt(id, 10),
+        schoolId,
+        changes: { field: 'photo_path', oldValue: student.old_photo_path || null, newValue: photoPath },
+        changedBy: req.user.id,
+        reason: 'Updated student passport photo from profile page',
+        ipAddress: req.ip,
+        deviceInfo: req.get('user-agent'),
+      });
+    } catch (e) {}
+
+    res.ok({ photo_path: photoPath }, 'Passport photo updated successfully.');
+  } catch (err) {
+    cleanupUploadedFiles(req);
+    next(err);
+  }
+};
+
 exports.uploadDocument = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -1991,14 +2095,11 @@ exports.uploadDocument = async (req, res, next) => {
     `, { replacements: { id, schoolId } });
 
     if (!student) {
-      if (req.file) {
-        const fs = require('fs');
-        try { fs.unlinkSync(req.file.path); } catch (e) {}
-      }
+      cleanupUploadedFiles(req);
       return res.fail('Student not found.', [], 404);
     }
 
-    if (!req.file) return res.fail('No file uploaded.');
+    if (!req.file) return res.fail('No file uploaded.', [], 422);
 
     const [[doc]] = await sequelize.query(`
       INSERT INTO student_documents (
@@ -2020,8 +2121,27 @@ exports.uploadDocument = async (req, res, next) => {
       }
     });
 
+    invalidateCache(schoolId, '/api/students');
+    invalidateCache(schoolId, `/api/students/${id}`);
+
+    try {
+      await writeAuditLog(sequelize, {
+        tableName: 'students',
+        recordId: parseInt(id, 10),
+        schoolId,
+        changes: { field: `document:${doc.document_type}`, oldValue: null, newValue: doc.name },
+        changedBy: req.user.id,
+        reason: `Uploaded student document "${doc.name}"`,
+        ipAddress: req.ip,
+        deviceInfo: req.get('user-agent'),
+      });
+    } catch (e) {}
+
     res.ok(doc, 'Document uploaded successfully.', 201);
-  } catch (err) { next(err); }
+  } catch (err) {
+    cleanupUploadedFiles(req);
+    next(err);
+  }
 };
 
 exports.deleteDocument = async (req, res, next) => {
@@ -2037,7 +2157,7 @@ exports.deleteDocument = async (req, res, next) => {
     if (!student) return res.fail('Student not found.', [], 404);
 
     const [[doc]] = await sequelize.query(`
-      SELECT id, file_path FROM student_documents WHERE id = :docId AND student_id = :id;
+      SELECT id, name, document_type, file_path FROM student_documents WHERE id = :docId AND student_id = :id;
     `, { replacements: { docId, id } });
 
     if (!doc) return res.fail('Document not found.', [], 404);
@@ -2046,9 +2166,24 @@ exports.deleteDocument = async (req, res, next) => {
     
     // Delete file from disk to prevent storage leaks
     if (doc.file_path) {
-      const fs = require('fs');
       try { fs.unlinkSync(doc.file_path); } catch (e) {}
     }
+
+    invalidateCache(schoolId, '/api/students');
+    invalidateCache(schoolId, `/api/students/${id}`);
+
+    try {
+      await writeAuditLog(sequelize, {
+        tableName: 'students',
+        recordId: parseInt(id, 10),
+        schoolId,
+        changes: { field: `document:${doc.document_type || 'deleted'}`, oldValue: doc.name, newValue: null },
+        changedBy: req.user.id,
+        reason: `Deleted student document "${doc.name}"`,
+        ipAddress: req.ip,
+        deviceInfo: req.get('user-agent'),
+      });
+    } catch (e) {}
 
     res.ok({}, 'Document deleted.');
   } catch (err) { next(err); }

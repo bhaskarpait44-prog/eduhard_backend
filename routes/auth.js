@@ -482,7 +482,8 @@ router.post('/change-password',
       if (role === 'parent') {
         await sequelize.query(`UPDATE student_profiles SET parent_password_hash = :hash WHERE id = :id`, { replacements: { hash, id } });
       } else {
-        await sequelize.query(`UPDATE ${table} SET password_hash = :hash, force_password_change = false, updated_at = NOW() WHERE id = :id`, { replacements: { hash, id } });
+        const extraSet = table === 'users' ? ', last_password_change = NOW()' : '';
+        await sequelize.query(`UPDATE ${table} SET password_hash = :hash, force_password_change = false${extraSet}, updated_at = NOW() WHERE id = :id`, { replacements: { hash, id } });
 
         // Sync if teacher
         if (role === 'teacher') {
@@ -502,17 +503,42 @@ router.post('/change-password',
   }
 );
 
-router.get('/me', authenticate, async (req, res) => {
-  // Middleware 'authenticate' already attached req.user
-  if (!req.user) return res.fail('Not authenticated.', [], 401);
-  
-  const normalizedRole = normalizeUserRole(req.user.role);
-  const permissions = Array.from(await loadUserPermissions(req.user.id, normalizedRole));
+router.get('/me', authenticate, async (req, res, next) => {
+  try {
+    // Middleware 'authenticate' already attached req.user
+    if (!req.user) return res.fail('Not authenticated.', [], 401);
 
-  res.ok({
-    user: req.user,
-    permissions,
-  });
+    const normalizedRole = normalizeUserRole(req.user.role);
+    const permissions = Array.from(await loadUserPermissions(req.user.id, normalizedRole));
+
+    let userPayload = req.user;
+    if (!['student', 'teacher', 'parent'].includes(normalizedRole)) {
+      const [[profileRow]] = await sequelize.query(`
+        SELECT id, school_id, name, email, phone, profile_photo,
+               date_of_birth, gender, address, employee_id, department,
+               designation, joining_date, highest_qualification, specialization,
+               years_of_experience, is_active, force_password_change,
+               last_password_change, last_login_at
+        FROM users
+        WHERE id = :id AND is_deleted = false
+        LIMIT 1;
+      `, { replacements: { id: req.user.id } });
+
+      if (profileRow) {
+        userPayload = {
+          ...req.user,
+          ...profileRow,
+          role: normalizedRole,
+          force_password_change: Boolean(profileRow.force_password_change),
+        };
+      }
+    }
+
+    res.ok({
+      user: userPayload,
+      permissions,
+    });
+  } catch (err) { next(err); }
 });
 
 /**
