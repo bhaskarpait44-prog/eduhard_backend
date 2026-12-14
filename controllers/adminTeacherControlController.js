@@ -122,6 +122,38 @@ async function grantTeacherAssignmentPermissions(teacherId, { isClassTeacher = f
   return perms.map((permission) => permission.name);
 }
 
+async function syncTeacherAssignmentPermissions(teacherId, grantedBy = null) {
+  const [[counts]] = await sequelize.query(`
+    SELECT
+      COUNT(*) FILTER (WHERE is_active = true)::int AS active_count,
+      COUNT(*) FILTER (WHERE is_active = true AND is_class_teacher = true)::int AS ct_count
+    FROM teacher_assignments
+    WHERE teacher_id = :teacherId;
+  `, { replacements: { teacherId: Number(teacherId) } });
+
+  if (counts.ct_count > 0) {
+    await grantTeacherAssignmentPermissions(teacherId, { isClassTeacher: true }, grantedBy);
+  } else {
+    // Revoke class-teacher-only attendance permissions if teacher no longer leads any active section
+    const ctOnlyNames = CLASS_TEACHER_PERMISSION_NAMES.filter((n) => !TEACHER_BASE_PERMISSION_NAMES.includes(n) && n !== 'attendance.view');
+    if (ctOnlyNames.length) {
+      await sequelize.query(`
+        DELETE FROM teacher_permissions tp
+        USING permissions p
+        WHERE tp.permission_id = p.id
+          AND tp.teacher_id = :teacherId
+          AND p.name IN (:names);
+      `, { replacements: { teacherId: Number(teacherId), names: ctOnlyNames } });
+    }
+    if (counts.active_count > 0) {
+      await grantTeacherAssignmentPermissions(teacherId, { isClassTeacher: false }, grantedBy);
+    } else {
+      clearPermissionCache(Number(teacherId), 'teacher');
+    }
+  }
+  clearPermissionCache(Number(teacherId), 'teacher');
+}
+
 exports.overview = async (req, res, next) => {
   try {
     const session = await getCurrentSession(req.user.school_id);
@@ -147,6 +179,14 @@ exports.overview = async (req, res, next) => {
             AND teacher.school_id = :schoolId
             AND teacher.is_deleted = false
         ) AS pending_corrections,
+        (
+          SELECT COUNT(*)
+          FROM student_correction_requests spcr
+          JOIN students st ON st.id = spcr.student_id
+          WHERE spcr.status = 'pending'
+            AND st.school_id = :schoolId
+            AND st.is_deleted = false
+        ) AS pending_student_corrections,
         (
           SELECT COUNT(*)
           FROM teacher_notices n
@@ -228,7 +268,9 @@ exports.assignments = async (req, res, next) => {
       SELECT
         ta.*,
         CONCAT(u.first_name, ' ', u.last_name) AS teacher_name,
+        u.employee_id AS employee_id,
         c.name AS class_name,
+        c.order_number AS class_order,
         c.stream AS class_stream,
         sec.name AS section_name,
         sub.name AS subject_name,
@@ -243,7 +285,7 @@ exports.assignments = async (req, res, next) => {
       WHERE ta.session_id = :sessionId 
         AND u.school_id = :schoolId
         AND (:teacherId::int IS NULL OR ta.teacher_id = :teacherId)
-      ORDER BY ta.is_active DESC, u.first_name ASC, u.last_name ASC, c.name ASC, sec.name ASC, ta.is_class_teacher DESC;
+      ORDER BY ta.is_active DESC, COALESCE(c.order_number, 999) ASC, sec.name ASC, ta.is_class_teacher DESC, u.first_name ASC, u.last_name ASC;
     `, { replacements: { sessionId: session?.id || 0, schoolId, teacherId } });
 
     // Check online status in Redis for each teacher using a pipeline
@@ -264,6 +306,64 @@ exports.assignments = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+async function upsertSubjectAssignment({ teacherId, sessionId, classId, sectionId, subjectId, transaction = null }) {
+  const qOpts = (replacements) => (transaction ? { replacements, transaction } : { replacements });
+  const [[existing]] = await sequelize.query(`
+    SELECT *
+    FROM teacher_assignments
+    WHERE session_id = :sessionId
+      AND teacher_id = :teacherId
+      AND class_id = :classId
+      AND section_id = :sectionId
+      AND subject_id = :subjectId
+    LIMIT 1;
+  `, qOpts({ sessionId, teacherId, classId, sectionId, subjectId }));
+
+  if (existing) {
+    if (existing.is_active) {
+      return { status: 'exists', row: existing };
+    }
+    const [[reactivated]] = await sequelize.query(`
+      UPDATE teacher_assignments
+      SET is_active = true, updated_at = NOW()
+      WHERE id = :id
+      RETURNING *;
+    `, qOpts({ id: existing.id }));
+    return { status: 'reactivated', row: reactivated };
+  }
+
+  const [[created]] = await sequelize.query(`
+    INSERT INTO teacher_assignments (
+      teacher_id, session_id, class_id, section_id, subject_id, is_class_teacher,
+      is_active, created_at, updated_at
+    )
+    VALUES (
+      :teacherId, :sessionId, :classId, :sectionId, :subjectId, false,
+      true, NOW(), NOW()
+    )
+    RETURNING *;
+  `, qOpts({ sessionId, teacherId, classId, sectionId, subjectId }));
+  return { status: 'created', row: created };
+}
+
+exports.schoolSubjectsCatalog = async (req, res, next) => {
+  try {
+    const [subjects] = await sequelize.query(`
+      SELECT s.id, s.class_id, s.name, s.code, c.name AS class_name, c.order_number AS class_order, c.stream AS class_stream
+      FROM subjects s
+      JOIN classes c ON c.id = s.class_id
+      WHERE c.school_id = :schoolId
+        AND c.is_deleted = false
+        AND c.is_active = true
+        AND s.is_deleted = false
+        AND s.is_active = true
+      ORDER BY COALESCE(c.order_number, 999) ASC, s.order_number ASC, s.name ASC;
+    `, { replacements: { schoolId: req.user.school_id } });
+
+    res.ok({ subjects }, `${subjects.length} subject(s) loaded.`);
+  } catch (err) { next(err); }
+};
+
 exports.createAssignment = async (req, res, next) => {
   try {
     const session = await getCurrentSession(req.user.school_id);
@@ -274,16 +374,16 @@ exports.createAssignment = async (req, res, next) => {
       return res.fail(`Current session is ${session.status || 'inactive'}${session.is_locked ? ' (locked)' : ''}. Cannot modify assignments.`, [], 422);
     }
 
-    const { teacher_id, class_id, section_id, subject_id = null, is_class_teacher = false } = req.body;
+    const { teacher_id, class_id, section_id, subject_id = null, subject_ids = null, is_class_teacher = false } = req.body;
     requireFields(req.body, ['teacher_id', 'class_id', 'section_id']);
 
     const schoolId = req.user.school_id;
 
-    // Validate teacher exists in this school
+    // Validate active teacher exists in this school
     const [[teacherValid]] = await sequelize.query(`
-      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_deleted = false LIMIT 1;
+      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
     `, { replacements: { teacherId: teacher_id, schoolId } });
-    if (!teacherValid) return res.fail('Teacher not found or unauthorized.', [], 404);
+    if (!teacherValid) return res.fail('Active teacher not found or unauthorized.', [], 404);
 
     // Validate class exists in this school
     const [[classValid]] = await sequelize.query(`
@@ -296,18 +396,6 @@ exports.createAssignment = async (req, res, next) => {
       SELECT id FROM sections WHERE id = :sectionId AND class_id = :classId AND is_deleted = false LIMIT 1;
     `, { replacements: { sectionId: section_id, classId: class_id } });
     if (!sectionValid) return res.fail('Section not found in the selected class.', [], 404);
-
-    // Validate subject belongs to the class (if subject_id is provided)
-    if (subject_id) {
-      const [[subjectValid]] = await sequelize.query(`
-        SELECT id FROM subjects WHERE id = :subjectId AND class_id = :classId AND is_deleted = false LIMIT 1;
-      `, { replacements: { subjectId: subject_id, classId: class_id } });
-      if (!subjectValid) return res.fail('Subject not found in the selected class.', [], 404);
-    }
-
-    if (!is_class_teacher && !subject_id) {
-      return res.fail('Subject must be selected for subject teacher assignments.', [], 422);
-    }
 
     if (is_class_teacher) {
       const [[existingClassTeacher]] = await sequelize.query(`
@@ -330,68 +418,335 @@ exports.createAssignment = async (req, res, next) => {
       if (existingClassTeacher) {
         return res.fail('An active class teacher is already assigned to this section.', [], 422);
       }
-    } else {
-      const [[existingSubjectAssignment]] = await sequelize.query(`
-        SELECT id
-        FROM teacher_assignments
-        WHERE session_id = :sessionId
-          AND teacher_id = :teacherId
-          AND class_id = :classId
-          AND section_id = :sectionId
-          AND subject_id = :subjectId
-          AND is_active = true
-        LIMIT 1;
+
+      const [[assignment]] = await sequelize.query(`
+        INSERT INTO teacher_assignments (
+          teacher_id, session_id, class_id, section_id, subject_id, is_class_teacher,
+          is_active, created_at, updated_at
+        )
+        VALUES (
+          :teacherId, :sessionId, :classId, :sectionId, NULL, true,
+          true, NOW(), NOW()
+        )
+        RETURNING *;
       `, {
         replacements: {
-          sessionId: session?.id || 0,
           teacherId: teacher_id,
+          sessionId: session?.id || 0,
           classId: class_id,
           sectionId: section_id,
-          subjectId: subject_id,
         },
       });
 
-      if (existingSubjectAssignment) {
-        return res.fail('This subject assignment already exists for the teacher.', [], 422);
-      }
+      const permissionsGranted = await grantTeacherAssignmentPermissions(
+        Number(teacher_id),
+        { isClassTeacher: true },
+        req.user.id
+      );
+
+      await audit('teacher_assignments', assignment.id, {
+        field: 'created',
+        oldValue: null,
+        newValue: 'class_teacher',
+        reason: 'Admin created teacher assignment',
+      }, req);
+
+      return res.ok({ assignment, assignments: [assignment], created_count: 1, permissions_granted: permissionsGranted }, 'Teacher assignment created.', 201);
     }
 
-    const [[assignment]] = await sequelize.query(`
-      INSERT INTO teacher_assignments (
-        teacher_id, session_id, class_id, section_id, subject_id, is_class_teacher,
-        is_active, created_at, updated_at
-      )
-      VALUES (
-        :teacherId, :sessionId, :classId, :sectionId, :subjectId, :isClassTeacher,
-        true, NOW(), NOW()
-      )
-      RETURNING *;
-    `, {
-      replacements: {
+    const requestedSubjects = Array.isArray(subject_ids) && subject_ids.length
+      ? [...new Set(subject_ids.map(Number).filter(Boolean))]
+      : (subject_id ? [Number(subject_id)] : []);
+
+    if (!requestedSubjects.length) {
+      return res.fail('Subject must be selected for subject teacher assignments.', [], 422);
+    }
+
+    const [validSubjects] = await sequelize.query(`
+      SELECT id FROM subjects WHERE id IN (:subjectIds) AND class_id = :classId AND is_deleted = false;
+    `, { replacements: { subjectIds: requestedSubjects, classId: class_id } });
+    if (validSubjects.length !== requestedSubjects.length) {
+      return res.fail('One or more selected subjects were not found in the selected class.', [], 404);
+    }
+
+    const createdAssignments = [];
+    let skippedCount = 0;
+
+    for (const subId of requestedSubjects) {
+      const result = await upsertSubjectAssignment({
         teacherId: teacher_id,
         sessionId: session?.id || 0,
         classId: class_id,
         sectionId: section_id,
-        subjectId: is_class_teacher ? null : subject_id,
-        isClassTeacher: Boolean(is_class_teacher),
+        subjectId: subId,
+      });
+
+      if (result.status === 'exists') {
+        if (requestedSubjects.length === 1) {
+          return res.fail('This subject assignment already exists for the teacher.', [], 422);
+        }
+        skippedCount += 1;
+        continue;
+      }
+
+      createdAssignments.push(result.row);
+
+      await audit('teacher_assignments', result.row.id, {
+        field: result.status === 'reactivated' ? 'reactivated' : 'created',
+        oldValue: result.status === 'reactivated' ? 'false' : null,
+        newValue: `subject:${subId}`,
+        reason: result.status === 'reactivated' ? 'Admin reactivated teacher assignment' : 'Admin created teacher assignment',
+      }, req);
+    }
+
+    const permissionsGranted = createdAssignments.length
+      ? await grantTeacherAssignmentPermissions(Number(teacher_id), { isClassTeacher: false }, req.user.id)
+      : [];
+
+    const msg = createdAssignments.length > 1
+      ? `${createdAssignments.length} subject assignments created${skippedCount ? ` (${skippedCount} already existed)` : ''}.`
+      : 'Teacher assignment created.';
+    res.ok(
+      {
+        assignment: createdAssignments[0] || null,
+        assignments: createdAssignments,
+        created_count: createdAssignments.length,
+        skipped_count: skippedCount,
+        permissions_granted: permissionsGranted,
       },
-    });
-
-    const permissionsGranted = await grantTeacherAssignmentPermissions(
-      Number(teacher_id),
-      { isClassTeacher: Boolean(is_class_teacher) },
-      req.user.id
+      msg,
+      201
     );
-
-    await audit('teacher_assignments', assignment.id, {
-      field: 'created',
-      oldValue: null,
-      newValue: is_class_teacher ? 'class_teacher' : `subject:${subject_id}`,
-      reason: 'Admin created teacher assignment',
-    }, req);
-
-    res.ok({ assignment, permissions_granted: permissionsGranted }, 'Teacher assignment created.', 201);
   } catch (err) { next(err); }
+};
+
+exports.copySectionAssignments = async (req, res, next) => {
+  const tx = await sequelize.transaction();
+  try {
+    const schoolId = req.user.school_id;
+    const session = await getCurrentSession(schoolId);
+    if (!session || session.status !== 'active' || session.is_locked) {
+      await tx.rollback();
+      return res.fail('Current session is locked or inactive.', [], 422);
+    }
+
+    const { source_section_id, target_section_id, include_class_teacher = false } = req.body;
+    requireFields(req.body, ['source_section_id', 'target_section_id']);
+    if (Number(source_section_id) === Number(target_section_id)) {
+      await tx.rollback();
+      return res.fail('Source and target sections must be different.', [], 422);
+    }
+
+    const [[srcSec]] = await sequelize.query(`
+      SELECT sec.id, sec.class_id, c.school_id
+      FROM sections sec
+      JOIN classes c ON c.id = sec.class_id
+      WHERE sec.id = :id AND sec.is_deleted = false AND c.school_id = :schoolId LIMIT 1;
+    `, { replacements: { id: Number(source_section_id), schoolId }, transaction: tx });
+    const [[tgtSec]] = await sequelize.query(`
+      SELECT sec.id, sec.class_id, c.school_id
+      FROM sections sec
+      JOIN classes c ON c.id = sec.class_id
+      WHERE sec.id = :id AND sec.is_deleted = false AND c.school_id = :schoolId LIMIT 1;
+    `, { replacements: { id: Number(target_section_id), schoolId }, transaction: tx });
+
+    if (!srcSec || !tgtSec) {
+      await tx.rollback();
+      return res.fail('Source or target section not found.', [], 404);
+    }
+
+    const [srcAssignments] = await sequelize.query(`
+      SELECT ta.*, sub.name AS subject_name
+      FROM teacher_assignments ta
+      JOIN teachers t ON t.id = ta.teacher_id
+      LEFT JOIN subjects sub ON sub.id = ta.subject_id
+      WHERE ta.session_id = :sessionId
+        AND ta.section_id = :srcSectionId
+        AND ta.is_active = true
+        AND t.is_active = true
+        AND t.is_deleted = false;
+    `, { replacements: { sessionId: session.id, srcSectionId: Number(source_section_id) }, transaction: tx });
+
+    if (!srcAssignments.length) {
+      await tx.rollback();
+      return res.fail('Source section has no active teacher assignments to copy.', [], 422);
+    }
+
+    // Build target class subject map by name so copying also works across different classes
+    const tgtSubjectByName = new Map();
+    if (srcSec.class_id !== tgtSec.class_id) {
+      const [tgtSubjects] = await sequelize.query(`
+        SELECT id, name FROM subjects WHERE class_id = :classId AND is_deleted = false AND is_active = true;
+      `, { replacements: { classId: tgtSec.class_id }, transaction: tx });
+      tgtSubjects.forEach((s) => {
+        tgtSubjectByName.set(String(s.name || '').trim().toLowerCase(), s.id);
+      });
+    }
+
+    let createdCount = 0;
+    let skippedCount = 0;
+    const touchedTeachers = new Set();
+
+    for (const src of srcAssignments) {
+      if (src.is_class_teacher && !include_class_teacher) continue;
+
+      if (src.is_class_teacher) {
+        const [[existingCT]] = await sequelize.query(`
+          SELECT id FROM teacher_assignments
+          WHERE session_id = :sessionId AND class_id = :classId AND section_id = :sectionId AND is_class_teacher = true AND is_active = true LIMIT 1;
+        `, { replacements: { sessionId: session.id, classId: tgtSec.class_id, sectionId: Number(target_section_id) }, transaction: tx });
+        if (existingCT) { skippedCount += 1; continue; }
+
+        await sequelize.query(`
+          INSERT INTO teacher_assignments (
+            teacher_id, session_id, class_id, section_id, subject_id, is_class_teacher,
+            is_active, created_at, updated_at
+          )
+          VALUES (
+            :teacherId, :sessionId, :classId, :sectionId, NULL, true,
+            true, NOW(), NOW()
+          );
+        `, {
+          replacements: {
+            teacherId: src.teacher_id,
+            sessionId: session.id,
+            classId: tgtSec.class_id,
+            sectionId: Number(target_section_id),
+          },
+          transaction: tx,
+        });
+        createdCount += 1;
+        touchedTeachers.add(src.teacher_id);
+      } else {
+        const targetSubId = srcSec.class_id === tgtSec.class_id
+          ? src.subject_id
+          : tgtSubjectByName.get(String(src.subject_name || '').trim().toLowerCase());
+        if (!targetSubId) {
+          skippedCount += 1;
+          continue;
+        }
+        const resUpsert = await upsertSubjectAssignment({
+          teacherId: src.teacher_id,
+          sessionId: session.id,
+          classId: tgtSec.class_id,
+          sectionId: Number(target_section_id),
+          subjectId: targetSubId,
+          transaction: tx,
+        });
+        if (resUpsert.status === 'exists') {
+          skippedCount += 1;
+          continue;
+        }
+        createdCount += 1;
+        touchedTeachers.add(src.teacher_id);
+      }
+    }
+
+    await tx.commit();
+    for (const tid of touchedTeachers) {
+      await syncTeacherAssignmentPermissions(tid, req.user.id);
+    }
+
+    res.ok(
+      { created_count: createdCount, skipped_count: skippedCount },
+      `Copied ${createdCount} assignment(s)${skippedCount ? ` (${skippedCount} skipped/already assigned)` : ''}.`
+    );
+  } catch (err) {
+    if (tx) await tx.rollback();
+    next(err);
+  }
+};
+
+exports.createCrossClassAssignments = async (req, res, next) => {
+  const tx = await sequelize.transaction();
+  try {
+    const schoolId = req.user.school_id;
+    const session = await getCurrentSession(schoolId);
+    if (!session || session.status !== 'active' || session.is_locked) {
+      await tx.rollback();
+      return res.fail('Current session is locked or inactive.', [], 422);
+    }
+
+    const { teacher_id, subject_name, targets } = req.body;
+    requireFields(req.body, ['teacher_id', 'subject_name']);
+    const cleanSubjectName = String(subject_name || '').trim();
+    if (!Array.isArray(targets) || !targets.length) {
+      await tx.rollback();
+      return res.fail('Select at least one class section.', [], 422);
+    }
+
+    const [[teacherValid]] = await sequelize.query(`
+      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
+    `, { replacements: { teacherId: Number(teacher_id), schoolId }, transaction: tx });
+    if (!teacherValid) {
+      await tx.rollback();
+      return res.fail('Active teacher not found or unauthorized.', [], 404);
+    }
+
+    const [schoolSubjects] = await sequelize.query(`
+      SELECT s.id, s.class_id, s.name
+      FROM subjects s
+      JOIN classes c ON c.id = s.class_id
+      WHERE c.school_id = :schoolId
+        AND c.is_deleted = false
+        AND s.is_deleted = false
+        AND s.is_active = true
+        AND LOWER(TRIM(s.name)) = LOWER(:subjectName);
+    `, { replacements: { schoolId, subjectName: cleanSubjectName }, transaction: tx });
+
+    const subjectByClass = new Map(schoolSubjects.map((s) => [Number(s.class_id), s.id]));
+
+    const created = [];
+    let skippedCount = 0;
+
+    for (const target of targets) {
+      const cid = Number(target.class_id);
+      const sid = Number(target.section_id);
+      const subId = subjectByClass.get(cid);
+      if (!cid || !sid || !subId) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const [[sectionValid]] = await sequelize.query(`
+        SELECT id FROM sections WHERE id = :sectionId AND class_id = :classId AND is_deleted = false LIMIT 1;
+      `, { replacements: { sectionId: sid, classId: cid }, transaction: tx });
+      if (!sectionValid) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const resUpsert = await upsertSubjectAssignment({
+        teacherId: Number(teacher_id),
+        sessionId: session.id,
+        classId: cid,
+        sectionId: sid,
+        subjectId: subId,
+        transaction: tx,
+      });
+
+      if (resUpsert.status === 'exists') {
+        skippedCount += 1;
+        continue;
+      }
+      created.push(resUpsert.row);
+    }
+
+    await tx.commit();
+
+    if (created.length) {
+      await syncTeacherAssignmentPermissions(Number(teacher_id), req.user.id);
+    }
+
+    res.ok(
+      { created_count: created.length, skipped_count: skippedCount, assignments: created },
+      `Assigned ${cleanSubjectName} across ${created.length} section(s)${skippedCount ? ` (${skippedCount} skipped)` : ''}.`,
+      201
+    );
+  } catch (err) {
+    if (tx) await tx.rollback();
+    next(err);
+  }
 };
 
 exports.updateAssignment = async (req, res, next) => {
@@ -417,8 +772,7 @@ exports.updateAssignment = async (req, res, next) => {
       return res.fail('The session associated with this assignment is locked or inactive.', [], 422);
     }
 
-    const session = await getCurrentSession(req.user.school_id);
-    const sessionId = session?.id || 0;
+    const sessionId = assignment.session_id;
 
     const finalTeacherId = teacher_id !== undefined ? Number(teacher_id) : assignment.teacher_id;
     const finalClassId = class_id !== undefined ? Number(class_id) : assignment.class_id;
@@ -427,12 +781,12 @@ exports.updateAssignment = async (req, res, next) => {
     const finalSubjectId = finalIsClassTeacher ? null : (subject_id !== undefined ? (subject_id ? Number(subject_id) : null) : assignment.subject_id);
     const finalIsActive = is_active !== undefined ? Boolean(is_active) : assignment.is_active;
 
-    // Validate updated entities if changed
-    if (teacher_id !== undefined) {
+    // Validate updated or reactivated teacher is active in this school
+    if (teacher_id !== undefined || finalIsActive === true) {
       const [[teacherValid]] = await sequelize.query(`
-        SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_deleted = false LIMIT 1;
+        SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
       `, { replacements: { teacherId: finalTeacherId, schoolId } });
-      if (!teacherValid) return res.fail('Teacher not found or unauthorized.', [], 404);
+      if (!teacherValid) return res.fail('Active teacher not found or unauthorized.', [], 404);
     }
 
     if (class_id !== undefined) {
@@ -542,12 +896,9 @@ exports.updateAssignment = async (req, res, next) => {
       },
     });
 
-    if (finalIsActive === true) {
-      await grantTeacherAssignmentPermissions(
-        Number(finalTeacherId),
-        { isClassTeacher: finalIsClassTeacher },
-        req.user.id
-      );
+    await syncTeacherAssignmentPermissions(finalTeacherId, req.user.id);
+    if (Number(finalTeacherId) !== Number(assignment.teacher_id)) {
+      await syncTeacherAssignmentPermissions(assignment.teacher_id, req.user.id);
     }
 
     await audit('teacher_assignments', Number(id), {
@@ -591,6 +942,7 @@ exports.deleteAssignment = async (req, res, next) => {
     }
 
     await sequelize.query(`DELETE FROM teacher_assignments WHERE id = :id;`, { replacements: { id } });
+    await syncTeacherAssignmentPermissions(assignment.teacher_id, req.user.id);
 
     await audit('teacher_assignments', Number(id), {
       field: 'deleted',
@@ -608,6 +960,85 @@ exports.deleteAssignment = async (req, res, next) => {
   }
 };
 
+async function findTimetableConflict({
+  sessionId,
+  teacherId,
+  classId,
+  sectionId,
+  dayOfWeek,
+  periodNumber,
+  roomNumber = null,
+  excludeIds = [],
+  transaction = null,
+}) {
+  const cleanIds = (Array.isArray(excludeIds) ? excludeIds : [excludeIds]).map(Number).filter(Boolean);
+  const excludeClause = cleanIds.length ? `AND ts.id NOT IN (${cleanIds.join(',')})` : '';
+  const formattedDay = dayOfWeek.charAt(0).toUpperCase() + dayOfWeek.slice(1);
+  const qOpts = (replacements) => (transaction ? { replacements, transaction } : { replacements });
+
+  const [[teacherConflict]] = await sequelize.query(`
+    SELECT ts.id, c.name AS class_name, sec.name AS section_name, CONCAT(t.first_name, ' ', t.last_name) AS teacher_name
+    FROM timetable_slots ts
+    JOIN classes c ON c.id = ts.class_id
+    JOIN sections sec ON sec.id = ts.section_id
+    JOIN teachers t ON t.id = ts.teacher_id
+    WHERE ts.session_id = :sessionId
+      AND ts.teacher_id = :teacherId
+      AND ts.day_of_week = :dayOfWeek
+      AND ts.period_number = :periodNumber
+      AND ts.is_active = true
+      ${excludeClause}
+    LIMIT 1;
+  `, qOpts({ sessionId, teacherId, dayOfWeek, periodNumber }));
+
+  if (teacherConflict) {
+    return `Teacher ${teacherConflict.teacher_name} is already scheduled for Period ${periodNumber} on ${formattedDay} in Class ${teacherConflict.class_name} ${teacherConflict.section_name}.`;
+  }
+
+  const [[slotConflict]] = await sequelize.query(`
+    SELECT ts.id, sub.name AS subject_name, CONCAT(t.first_name, ' ', t.last_name) AS teacher_name
+    FROM timetable_slots ts
+    JOIN subjects sub ON sub.id = ts.subject_id
+    JOIN teachers t ON t.id = ts.teacher_id
+    WHERE ts.session_id = :sessionId
+      AND ts.class_id = :classId
+      AND ts.section_id = :sectionId
+      AND ts.day_of_week = :dayOfWeek
+      AND ts.period_number = :periodNumber
+      AND ts.is_active = true
+      ${excludeClause}
+    LIMIT 1;
+  `, qOpts({ sessionId, classId, sectionId, dayOfWeek, periodNumber }));
+
+  if (slotConflict) {
+    return `This class section already has ${slotConflict.subject_name} (${slotConflict.teacher_name}) scheduled in Period ${periodNumber} on ${formattedDay}.`;
+  }
+
+  const trimmedRoom = roomNumber ? String(roomNumber).trim() : '';
+  if (trimmedRoom) {
+    const [[roomConflict]] = await sequelize.query(`
+      SELECT ts.id, c.name AS class_name, sec.name AS section_name, sub.name AS subject_name
+      FROM timetable_slots ts
+      JOIN classes c ON c.id = ts.class_id
+      JOIN sections sec ON sec.id = ts.section_id
+      JOIN subjects sub ON sub.id = ts.subject_id
+      WHERE ts.session_id = :sessionId
+        AND LOWER(TRIM(COALESCE(ts.room_number, ''))) = LOWER(:roomNumber)
+        AND ts.day_of_week = :dayOfWeek
+        AND ts.period_number = :periodNumber
+        AND ts.is_active = true
+        ${excludeClause}
+      LIMIT 1;
+    `, qOpts({ sessionId, roomNumber: trimmedRoom, dayOfWeek, periodNumber }));
+
+    if (roomConflict) {
+      return `Room ${trimmedRoom} is already booked in Period ${periodNumber} on ${formattedDay} for Class ${roomConflict.class_name} ${roomConflict.section_name} (${roomConflict.subject_name}).`;
+    }
+  }
+
+  return null;
+}
+
 exports.timetable = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
@@ -621,19 +1052,19 @@ exports.timetable = async (req, res, next) => {
         c.name AS class_name,
         c.stream AS class_stream,
         sec.name AS section_name,
-        sub.name AS subject_name
+        sub.name AS subject_name,
+        COALESCE(ta.is_active, false) AS assignment_active
       FROM timetable_slots ts
       JOIN teachers u ON u.id = ts.teacher_id
       JOIN classes c ON c.id = ts.class_id
       JOIN sections sec ON sec.id = ts.section_id
       JOIN subjects sub ON sub.id = ts.subject_id
-      JOIN teacher_assignments ta
+      LEFT JOIN teacher_assignments ta
         ON ta.session_id = ts.session_id
        AND ta.class_id = ts.class_id
        AND ta.section_id = ts.section_id
        AND ta.teacher_id = ts.teacher_id
        AND ta.subject_id = ts.subject_id
-       AND ta.is_active = true
       WHERE ts.session_id = :sessionId 
         AND u.school_id = :schoolId
         AND (:teacherId::int IS NULL OR ts.teacher_id = :teacherId)
@@ -641,6 +1072,42 @@ exports.timetable = async (req, res, next) => {
     `, { replacements: { sessionId: session?.id || 0, schoolId, teacherId } });
 
     res.ok({ session, timetable: rows }, `${rows.length} timetable slot(s) found.`);
+  } catch (err) { next(err); }
+};
+
+exports.getTimetableConfig = async (req, res, next) => {
+  try {
+    await sequelize.query(`ALTER TABLE schools ADD COLUMN IF NOT EXISTS timetable_config JSONB DEFAULT NULL;`);
+    const [[school]] = await sequelize.query(`
+      SELECT timetable_config FROM schools WHERE id = :schoolId LIMIT 1;
+    `, { replacements: { schoolId: req.user.school_id } });
+
+    res.ok({ config: school?.timetable_config || null }, 'Timetable configuration retrieved.');
+  } catch (err) { next(err); }
+};
+
+exports.updateTimetableConfig = async (req, res, next) => {
+  try {
+    await sequelize.query(`ALTER TABLE schools ADD COLUMN IF NOT EXISTS timetable_config JSONB DEFAULT NULL;`);
+    const { periods, breaks = [], showSaturday = true } = req.body;
+    if (!periods || typeof periods !== 'object' || Array.isArray(periods) || !Object.keys(periods).length) {
+      return res.fail('periods object with at least one period is required.', [], 422);
+    }
+
+    const cleanConfig = { periods, breaks: Array.isArray(breaks) ? breaks : [], showSaturday: showSaturday !== false };
+    await sequelize.query(`
+      UPDATE schools
+      SET timetable_config = :config::jsonb,
+          updated_at = NOW()
+      WHERE id = :schoolId;
+    `, {
+      replacements: {
+        schoolId: req.user.school_id,
+        config: JSON.stringify(cleanConfig),
+      },
+    });
+
+    res.ok({ config: cleanConfig }, 'Timetable configuration saved.');
   } catch (err) { next(err); }
 };
 
@@ -663,14 +1130,21 @@ exports.createTimetableSlot = async (req, res, next) => {
     if (!DAY_NAMES.includes(day_of_week)) {
       return res.fail('Invalid day_of_week.', [], 422);
     }
+    const parsedPeriod = Number(period_number);
+    if (!Number.isInteger(parsedPeriod) || parsedPeriod < 1) {
+      return res.fail('period_number must be a positive integer.', [], 422);
+    }
+    if (String(end_time) <= String(start_time)) {
+      return res.fail('end_time must be after start_time.', [], 422);
+    }
 
     const schoolId = req.user.school_id;
 
-    // Validate teacher exists in this school
+    // Validate active teacher exists in this school
     const [[teacherValid]] = await sequelize.query(`
-      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_deleted = false LIMIT 1;
+      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
     `, { replacements: { teacherId: teacher_id, schoolId } });
-    if (!teacherValid) return res.fail('Teacher not found or unauthorized.', [], 404);
+    if (!teacherValid) return res.fail('Active teacher not found or unauthorized.', [], 404);
 
     // Validate class exists in this school
     const [[classValid]] = await sequelize.query(`
@@ -714,32 +1188,16 @@ exports.createTimetableSlot = async (req, res, next) => {
       return res.fail('The selected teacher is not actively assigned to this subject for the chosen class and section.', [], 422);
     }
 
-    // Check if teacher is already allocated to another slot on this day and period
-    const [[teacherConflict]] = await sequelize.query(`
-      SELECT ts.id, c.name AS class_name, sec.name AS section_name, CONCAT(t.first_name, ' ', t.last_name) AS teacher_name
-      FROM timetable_slots ts
-      JOIN classes c ON c.id = ts.class_id
-      JOIN sections sec ON sec.id = ts.section_id
-      JOIN teachers t ON t.id = ts.teacher_id
-      WHERE ts.session_id = :sessionId
-        AND ts.teacher_id = :teacherId
-        AND ts.day_of_week = :dayOfWeek
-        AND ts.period_number = :periodNumber
-        AND ts.is_active = true
-      LIMIT 1;
-    `, {
-      replacements: {
-        sessionId: session?.id || 0,
-        teacherId: teacher_id,
-        dayOfWeek: day_of_week,
-        periodNumber: Number(period_number),
-      }
+    const conflictMsg = await findTimetableConflict({
+      sessionId: session?.id || 0,
+      teacherId: teacher_id,
+      classId: class_id,
+      sectionId: section_id,
+      dayOfWeek: day_of_week,
+      periodNumber: parsedPeriod,
+      roomNumber: room_number,
     });
-
-    if (teacherConflict) {
-      const formattedDay = day_of_week.charAt(0).toUpperCase() + day_of_week.slice(1);
-      return res.fail(`Teacher ${teacherConflict.teacher_name} is already scheduled for Period ${period_number} on ${formattedDay} in Class ${teacherConflict.class_name} ${teacherConflict.section_name}.`, [], 422);
-    }
+    if (conflictMsg) return res.fail(conflictMsg, [], 422);
 
     const [[slot]] = await sequelize.query(`
       INSERT INTO timetable_slots (
@@ -807,9 +1265,20 @@ exports.updateTimetableSlot = async (req, res, next) => {
     const finalSectionId = req.body.section_id !== undefined ? Number(req.body.section_id) : slot.section_id;
     const finalSubjectId = req.body.subject_id !== undefined ? Number(req.body.subject_id) : slot.subject_id;
     const finalDayOfWeek = req.body.day_of_week !== undefined ? req.body.day_of_week : slot.day_of_week;
+    const finalPeriodNumber = req.body.period_number !== undefined ? Number(req.body.period_number) : slot.period_number;
+    const finalStartTime = req.body.start_time !== undefined ? String(req.body.start_time) : String(slot.start_time);
+    const finalEndTime = req.body.end_time !== undefined ? String(req.body.end_time) : String(slot.end_time);
+    const finalRoomNumber = req.body.room_number !== undefined ? req.body.room_number : slot.room_number;
+    const finalIsActive = req.body.is_active !== undefined ? Boolean(req.body.is_active) : slot.is_active;
 
     if (req.body.day_of_week !== undefined && !DAY_NAMES.includes(finalDayOfWeek)) {
       return res.fail('Invalid day_of_week.', [], 422);
+    }
+    if (!Number.isInteger(finalPeriodNumber) || finalPeriodNumber < 1) {
+      return res.fail('period_number must be a positive integer.', [], 422);
+    }
+    if (finalEndTime <= finalStartTime) {
+      return res.fail('end_time must be after start_time.', [], 422);
     }
 
     // Validate teacher exists
@@ -876,35 +1345,18 @@ exports.updateTimetableSlot = async (req, res, next) => {
       }
     }
 
-    // Check if teacher is already allocated to another slot on this day and period
-    const [[teacherConflict]] = await sequelize.query(`
-      SELECT ts.id, c.name AS class_name, sec.name AS section_name, CONCAT(t.first_name, ' ', t.last_name) AS teacher_name
-      FROM timetable_slots ts
-      JOIN classes c ON c.id = ts.class_id
-      JOIN sections sec ON sec.id = ts.section_id
-      JOIN teachers t ON t.id = ts.teacher_id
-      WHERE ts.session_id = :sessionId
-        AND ts.teacher_id = :teacherId
-        AND ts.day_of_week = :dayOfWeek
-        AND ts.period_number = :periodNumber
-        AND ts.is_active = true
-        AND ts.id <> :slotId
-      LIMIT 1;
-    `, {
-      replacements: {
+    if (finalIsActive) {
+      const conflictMsg = await findTimetableConflict({
         sessionId: slot.session_id,
         teacherId: finalTeacherId,
+        classId: finalClassId,
+        sectionId: finalSectionId,
         dayOfWeek: finalDayOfWeek,
-        periodNumber: Number(req.body.period_number !== undefined ? req.body.period_number : slot.period_number),
-        slotId: Number(id),
-      }
-    });
-
-    if (teacherConflict) {
-      const targetDay = finalDayOfWeek;
-      const formattedDay = targetDay.charAt(0).toUpperCase() + targetDay.slice(1);
-      const targetPeriod = req.body.period_number !== undefined ? req.body.period_number : slot.period_number;
-      return res.fail(`Teacher ${teacherConflict.teacher_name} is already scheduled for Period ${targetPeriod} on ${formattedDay} in Class ${teacherConflict.class_name} ${teacherConflict.section_name}.`, [], 422);
+        periodNumber: finalPeriodNumber,
+        roomNumber: finalRoomNumber,
+        excludeIds: [Number(id)],
+      });
+      if (conflictMsg) return res.fail(conflictMsg, [], 422);
     }
 
     const setClause = updates.map((field) => `${field} = :${field}`).join(', ');
@@ -958,6 +1410,248 @@ exports.deleteTimetableSlot = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+exports.swapTimetableSlots = async (req, res, next) => {
+  const tx = await sequelize.transaction();
+  try {
+    const { slot_a_id, slot_b_id } = req.body;
+    requireFields(req.body, ['slot_a_id', 'slot_b_id']);
+    const idA = Number(slot_a_id);
+    const idB = Number(slot_b_id);
+    if (!idA || !idB || idA === idB) {
+      await tx.rollback();
+      return res.fail('Two distinct valid slot IDs are required to swap.', [], 422);
+    }
+
+    const schoolId = req.user.school_id;
+    const [rows] = await sequelize.query(`
+      SELECT ts.*, s.status, s.is_locked
+      FROM timetable_slots ts
+      JOIN sessions s ON s.id = ts.session_id
+      WHERE ts.id IN (:idA, :idB) AND s.school_id = :schoolId;
+    `, { replacements: { idA, idB, schoolId }, transaction: tx });
+
+    if (rows.length !== 2) {
+      await tx.rollback();
+      return res.fail('One or both timetable slots were not found.', [], 404);
+    }
+    const slotA = rows.find((r) => Number(r.id) === idA);
+    const slotB = rows.find((r) => Number(r.id) === idB);
+
+    if (slotA.session_id !== slotB.session_id) {
+      await tx.rollback();
+      return res.fail('Cannot swap slots from different academic sessions.', [], 422);
+    }
+    if (slotA.status !== 'active' || slotA.is_locked) {
+      await tx.rollback();
+      return res.fail('Timetable session is locked or inactive.', [], 422);
+    }
+
+    // Verify swapping positions does not conflict with any third active slot
+    if (slotA.is_active) {
+      const msgA = await findTimetableConflict({
+        sessionId: slotA.session_id,
+        teacherId: slotA.teacher_id,
+        classId: slotA.class_id,
+        sectionId: slotA.section_id,
+        dayOfWeek: slotB.day_of_week,
+        periodNumber: slotB.period_number,
+        roomNumber: slotA.room_number,
+        excludeIds: [idA, idB],
+        transaction: tx,
+      });
+      if (msgA) {
+        await tx.rollback();
+        return res.fail(`Swap blocked: ${msgA}`, [], 422);
+      }
+    }
+
+    if (slotB.is_active) {
+      const msgB = await findTimetableConflict({
+        sessionId: slotB.session_id,
+        teacherId: slotB.teacher_id,
+        classId: slotB.class_id,
+        sectionId: slotB.section_id,
+        dayOfWeek: slotA.day_of_week,
+        periodNumber: slotA.period_number,
+        roomNumber: slotB.room_number,
+        excludeIds: [idA, idB],
+        transaction: tx,
+      });
+      if (msgB) {
+        await tx.rollback();
+        return res.fail(`Swap blocked: ${msgB}`, [], 422);
+      }
+    }
+
+    await sequelize.query(`
+      UPDATE timetable_slots
+      SET day_of_week = :dayOfWeek,
+          period_number = :periodNumber,
+          start_time = :startTime,
+          end_time = :endTime,
+          updated_at = NOW()
+      WHERE id = :id;
+    `, {
+      replacements: {
+        id: idA,
+        dayOfWeek: slotB.day_of_week,
+        periodNumber: slotB.period_number,
+        startTime: slotB.start_time,
+        endTime: slotB.end_time,
+      },
+      transaction: tx,
+    });
+
+    await sequelize.query(`
+      UPDATE timetable_slots
+      SET day_of_week = :dayOfWeek,
+          period_number = :periodNumber,
+          start_time = :startTime,
+          end_time = :endTime,
+          updated_at = NOW()
+      WHERE id = :id;
+    `, {
+      replacements: {
+        id: idB,
+        dayOfWeek: slotA.day_of_week,
+        periodNumber: slotA.period_number,
+        startTime: slotA.start_time,
+        endTime: slotA.end_time,
+      },
+      transaction: tx,
+    });
+
+    await tx.commit();
+
+    await audit('timetable_slots', idA, {
+      field: 'swapped',
+      oldValue: `${slotA.day_of_week}:${slotA.period_number}`,
+      newValue: `${slotB.day_of_week}:${slotB.period_number}`,
+      reason: `Swapped with timetable slot #${idB}`,
+    }, req);
+
+    res.ok({ slot_a_id: idA, slot_b_id: idB }, 'Timetable slots swapped successfully.');
+  } catch (err) {
+    if (tx) await tx.rollback();
+    next(err);
+  }
+};
+
+exports.copyTimetableDay = async (req, res, next) => {
+  const tx = await sequelize.transaction();
+  try {
+    const schoolId = req.user.school_id;
+    const session = await getCurrentSession(schoolId);
+    if (!session) {
+      await tx.rollback();
+      return res.fail('No current session found.', [], 422);
+    }
+    if (session.status !== 'active' || session.is_locked) {
+      await tx.rollback();
+      return res.fail('Current session is locked or inactive.', [], 422);
+    }
+
+    const { source_day, target_days, class_id = null, section_id = null, teacher_id = null } = req.body;
+    if (!DAY_NAMES.includes(source_day)) {
+      await tx.rollback();
+      return res.fail('Invalid source_day.', [], 422);
+    }
+    const cleanTargets = (Array.isArray(target_days) ? target_days : []).filter(
+      (d) => DAY_NAMES.includes(d) && d !== source_day
+    );
+    if (!cleanTargets.length) {
+      await tx.rollback();
+      return res.fail('Select at least one target day different from source_day.', [], 422);
+    }
+
+    const [sourceSlots] = await sequelize.query(`
+      SELECT ts.*
+      FROM timetable_slots ts
+      JOIN teachers t ON t.id = ts.teacher_id
+      WHERE ts.session_id = :sessionId
+        AND t.school_id = :schoolId
+        AND ts.day_of_week = :sourceDay
+        AND ts.is_active = true
+        AND (:classId::int IS NULL OR ts.class_id = :classId)
+        AND (:sectionId::int IS NULL OR ts.section_id = :sectionId)
+        AND (:teacherId::int IS NULL OR ts.teacher_id = :teacherId)
+      ORDER BY ts.period_number ASC;
+    `, {
+      replacements: {
+        sessionId: session.id,
+        schoolId,
+        sourceDay: source_day,
+        classId: class_id ? Number(class_id) : null,
+        sectionId: section_id ? Number(section_id) : null,
+        teacherId: teacher_id ? Number(teacher_id) : null,
+      },
+      transaction: tx,
+    });
+
+    if (!sourceSlots.length) {
+      await tx.rollback();
+      return res.fail(`No active slots found on ${source_day} matching your filters.`, [], 422);
+    }
+
+    let createdCount = 0;
+    const skipped = [];
+
+    for (const targetDay of cleanTargets) {
+      for (const s of sourceSlots) {
+        const conflict = await findTimetableConflict({
+          sessionId: session.id,
+          teacherId: s.teacher_id,
+          classId: s.class_id,
+          sectionId: s.section_id,
+          dayOfWeek: targetDay,
+          periodNumber: s.period_number,
+          roomNumber: s.room_number,
+          transaction: tx,
+        });
+        if (conflict) {
+          skipped.push({ day: targetDay, period: s.period_number, reason: conflict });
+          continue;
+        }
+        await sequelize.query(`
+          INSERT INTO timetable_slots (
+            session_id, class_id, section_id, teacher_id, subject_id, day_of_week,
+            period_number, start_time, end_time, room_number, is_active
+          )
+          VALUES (
+            :sessionId, :classId, :sectionId, :teacherId, :subjectId, :dayOfWeek,
+            :periodNumber, :startTime, :endTime, :roomNumber, true
+          );
+        `, {
+          replacements: {
+            sessionId: session.id,
+            classId: s.class_id,
+            sectionId: s.section_id,
+            teacherId: s.teacher_id,
+            subjectId: s.subject_id,
+            dayOfWeek: targetDay,
+            periodNumber: s.period_number,
+            startTime: s.start_time,
+            endTime: s.end_time,
+            roomNumber: s.room_number,
+          },
+          transaction: tx,
+        });
+        createdCount += 1;
+      }
+    }
+
+    await tx.commit();
+
+    res.ok(
+      { created_count: createdCount, skipped_count: skipped.length, skipped },
+      `Copied ${createdCount} slot(s)${skipped.length ? ` (${skipped.length} skipped due to conflicts)` : ''}.`
+    );
+  } catch (err) {
+    if (tx) await tx.rollback();
+    next(err);
+  }
+};
+
 exports.homework = async (req, res, next) => {
   try {
     const session = await getCurrentSession(req.user.school_id);
@@ -976,7 +1670,7 @@ exports.homework = async (req, res, next) => {
       JOIN classes c ON c.id = h.class_id
       JOIN sections sec ON sec.id = h.section_id
       JOIN subjects sub ON sub.id = h.subject_id
-      JOIN enrollments e
+      LEFT JOIN enrollments e
         ON e.class_id = h.class_id
        AND e.section_id = h.section_id
        AND e.session_id = h.session_id
@@ -986,6 +1680,7 @@ exports.homework = async (req, res, next) => {
        AND hs.enrollment_id = e.id
       WHERE h.session_id = :sessionId
         AND u.school_id = :schoolId
+        AND u.is_deleted = false
       GROUP BY h.id, u.id, c.id, c.name, c.stream, sec.id, sec.name, sub.id, sub.name
       ORDER BY h.created_at DESC;
     `, { 
@@ -1123,8 +1818,9 @@ exports.createNotice = async (req, res, next) => {
       posted_by_teacher_id = null, // Allow specifying a teacher ID if posted on behalf of one
     } = req.body;
 
-    if (expiry_date && /^\d{4}-\d{2}-\d{2}$/.test(expiry_date)) {
-      expiry_date = `${expiry_date}T23:59:59`;
+    let resolvedExpiryDate = expiry_date;
+    if (resolvedExpiryDate && /^\d{4}-\d{2}-\d{2}$/.test(resolvedExpiryDate)) {
+      resolvedExpiryDate = `${resolvedExpiryDate}T23:59:59`;
     }
 
     const allowedCategories = new Set(['general', 'homework', 'exam', 'event', 'holiday', 'other', 'fee']);
@@ -1132,8 +1828,8 @@ exports.createNotice = async (req, res, next) => {
     if (!title || !content || !target_scope) return res.fail('title, content and target_scope are required.', [], 422);
     if (!allowedCategories.has(category)) return res.fail('category is invalid.', [], 422);
     if (!allowedScopes.has(target_scope)) return res.fail('target_scope is invalid.', [], 422);
-    if (expiry_date && publish_date) {
-      const expiry = new Date(expiry_date).toISOString().slice(0, 10);
+    if (resolvedExpiryDate && publish_date) {
+      const expiry = new Date(resolvedExpiryDate).toISOString().slice(0, 10);
       const publish = new Date(publish_date).toISOString().slice(0, 10);
       if (expiry < publish) {
         return res.fail('expiry_date cannot be earlier than publish_date.', [], 422);
@@ -1243,7 +1939,7 @@ exports.createNotice = async (req, res, next) => {
         targetScope: target_scope,
         attachmentPath,
         publishDate: publish_date,
-        expiryDate: expiry_date,
+        expiryDate: resolvedExpiryDate,
       },
     });
 
@@ -1285,7 +1981,7 @@ exports.updateNotice = async (req, res, next) => {
   try {
     const { id } = req.params;
     const [[notice]] = await sequelize.query(`
-      SELECT n.id, n.is_active
+      SELECT n.id, n.title, n.category, n.is_active, n.expiry_date
       FROM teacher_notices n
       LEFT JOIN teachers t ON t.id = n.teacher_id
       LEFT JOIN users u ON u.id = n.created_by_user_id
@@ -1325,12 +2021,23 @@ exports.updateNotice = async (req, res, next) => {
       },
     });
 
-    await audit('teacher_notices', Number(id), {
-      field: 'is_active',
-      oldValue: notice.is_active,
-      newValue: req.body.is_active,
-      reason: 'Admin updated teacher notice',
-    }, req);
+    const noticeAuditChanges = [];
+    if (req.body.title !== undefined && req.body.title !== notice.title) {
+      noticeAuditChanges.push({ field: 'title', oldValue: notice.title, newValue: req.body.title, reason: 'Admin updated teacher notice' });
+    }
+    if (req.body.category !== undefined && req.body.category !== notice.category) {
+      noticeAuditChanges.push({ field: 'category', oldValue: notice.category, newValue: req.body.category, reason: 'Admin updated teacher notice' });
+    }
+    if (req.body.is_active !== undefined && req.body.is_active !== notice.is_active) {
+      noticeAuditChanges.push({ field: 'is_active', oldValue: notice.is_active, newValue: req.body.is_active, reason: 'Admin updated teacher notice' });
+    }
+    if (req.body.hasOwnProperty('expiry_date')) {
+      noticeAuditChanges.push({ field: 'expiry_date', oldValue: notice.expiry_date, newValue: finalExpiryDate, reason: 'Admin updated teacher notice' });
+    }
+    if (!noticeAuditChanges.length) {
+      noticeAuditChanges.push({ field: 'updated', oldValue: null, newValue: req.body.title || notice.title, reason: 'Admin updated teacher notice' });
+    }
+    await audit('teacher_notices', Number(id), noticeAuditChanges, req);
 
     res.ok({ id: Number(id) }, 'Teacher notice updated.');
   } catch (err) { next(err); }
@@ -1553,7 +2260,7 @@ exports.reviewCorrectionRequest = async (req, res, next) => {
       return res.fail('Only pending correction requests can be reviewed.', [], 422);
     }
 
-    const allowedFields = new Set(['phone', 'email', 'address', 'first_name', 'last_name', 'department', 'designation', 'joining_date', 'employee_id']);
+    const allowedFields = new Set(['phone', 'email', 'address', 'first_name', 'last_name', 'department', 'designation', 'joining_date', 'employee_id', 'date_of_birth', 'gender']);
     ['highest_qualification', 'specialization', 'university_name', 'graduation_year', 'years_of_experience'].forEach((field) => allowedFields.add(field));
     if (status === 'approved' && !allowedFields.has(request.field_name)) {
       await tx.rollback();
@@ -1561,6 +2268,59 @@ exports.reviewCorrectionRequest = async (req, res, next) => {
     }
 
     if (status === 'approved') {
+      let coercedValue = request.requested_value != null ? String(request.requested_value).trim() : '';
+
+      if (['first_name', 'last_name', 'email'].includes(request.field_name) && !coercedValue) {
+        await tx.rollback();
+        return res.fail(`${request.field_name} cannot be empty.`, [], 422);
+      }
+
+      if (request.field_name === 'graduation_year') {
+        const yr = Number(coercedValue);
+        if (!Number.isInteger(yr) || yr < 1950 || yr > 2100) {
+          await tx.rollback();
+          return res.fail('graduation_year must be a valid 4-digit year (1950–2100).', [], 422);
+        }
+        coercedValue = yr;
+      } else if (request.field_name === 'years_of_experience') {
+        const exp = Number(coercedValue);
+        if (!Number.isFinite(exp) || exp < 0 || exp > 70) {
+          await tx.rollback();
+          return res.fail('years_of_experience must be a valid non-negative number.', [], 422);
+        }
+        coercedValue = exp;
+      } else if (['date_of_birth', 'joining_date'].includes(request.field_name)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(coercedValue) || Number.isNaN(Date.parse(coercedValue))) {
+          await tx.rollback();
+          return res.fail(`${request.field_name} must be a valid date (YYYY-MM-DD).`, [], 422);
+        }
+      } else if (request.field_name === 'gender') {
+        coercedValue = coercedValue.toLowerCase();
+        if (!['male', 'female', 'other'].includes(coercedValue)) {
+          await tx.rollback();
+          return res.fail('gender must be male, female, or other.', [], 422);
+        }
+      }
+
+      if (request.field_name === 'email') {
+        const [[dupEmail]] = await sequelize.query(`
+          SELECT id FROM teachers
+          WHERE school_id = :schoolId AND LOWER(email) = LOWER(:email) AND id <> :teacherId AND is_deleted = false
+          LIMIT 1;
+        `, {
+          replacements: {
+            schoolId: req.user.school_id,
+            email: coercedValue,
+            teacherId: request.teacher_id,
+          },
+          transaction: tx,
+        });
+        if (dupEmail) {
+          await tx.rollback();
+          return res.fail('Another teacher in this school already uses that email address.', [], 422);
+        }
+      }
+
       await sequelize.query(`
         UPDATE teachers
         SET ${request.field_name} = :requestedValue,
@@ -1568,7 +2328,7 @@ exports.reviewCorrectionRequest = async (req, res, next) => {
         WHERE id = :teacherId;
       `, {
         replacements: {
-          requestedValue: request.requested_value,
+          requestedValue: coercedValue,
           teacherId: request.teacher_id,
         },
         transaction: tx,
@@ -1610,6 +2370,15 @@ exports.reviewCorrectionRequest = async (req, res, next) => {
       newValue: status,
       reason: 'Admin reviewed teacher profile correction request',
     }, req);
+
+    if (status === 'approved') {
+      await audit('teachers', request.teacher_id, {
+        field: request.field_name,
+        oldValue: request.current_value,
+        newValue: request.requested_value,
+        reason: 'Profile correction request approved',
+      }, req);
+    }
 
     res.ok({ id: Number(id), status }, 'Correction request reviewed.');
   } catch (err) {
@@ -1684,15 +2453,36 @@ exports.reviewStudentCorrectionRequest = async (req, res, next) => {
     }
 
     if (status === 'approved') {
+      let coercedStudentValue = request.requested_value != null ? String(request.requested_value).trim() : '';
+      const requestReason = request.reason || request.change_reason || 'N/A';
+
+      if (['first_name', 'last_name'].includes(request.field_name) && !coercedStudentValue) {
+        await tx.rollback();
+        return res.fail(`${request.field_name} cannot be empty.`, [], 422);
+      }
+      if (request.field_name === 'date_of_birth') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(coercedStudentValue) || Number.isNaN(Date.parse(coercedStudentValue))) {
+          await tx.rollback();
+          return res.fail('date_of_birth must be a valid date (YYYY-MM-DD).', [], 422);
+        }
+      }
+      if (request.field_name === 'gender') {
+        coercedStudentValue = coercedStudentValue.toLowerCase();
+        if (!['male', 'female', 'other'].includes(coercedStudentValue)) {
+          await tx.rollback();
+          return res.fail('gender must be male, female, or other.', [], 422);
+        }
+      }
+
       const isProfileField = ['phone', 'email', 'address', 'father_name', 'mother_name'].includes(request.field_name);
       
       if (isProfileField) {
         // Use versioned profile updates to avoid trigger exception
         await profileVersioning.update({
           studentId: request.student_id,
-          newData: { [request.field_name]: request.requested_value },
+          newData: { [request.field_name]: coercedStudentValue },
           changedBy: req.user.id,
-          changeReason: `Approved Correction Request: ${request.change_reason || 'N/A'}`,
+          changeReason: `Approved Correction Request: ${requestReason}`,
           ipAddress: req.ip,
           deviceInfo: req.headers['user-agent'],
           transaction: tx
@@ -1701,7 +2491,7 @@ exports.reviewStudentCorrectionRequest = async (req, res, next) => {
         // Set audit context so trigger attributes name/dob/gender change correctly
         await auditLogger.setContext(sequelize, {
           changedBy: req.user.id,
-          reason: `Approved Correction Request: ${request.change_reason || 'N/A'}`,
+          reason: `Approved Correction Request: ${requestReason}`,
           ipAddress: req.ip,
           deviceInfo: req.headers['user-agent']
         }, tx);
@@ -1713,7 +2503,7 @@ exports.reviewStudentCorrectionRequest = async (req, res, next) => {
           WHERE id = :studentId;
         `, {
           replacements: {
-            requestedValue: request.requested_value,
+            requestedValue: coercedStudentValue,
             studentId: request.student_id,
           },
           transaction: tx,
@@ -2077,19 +2867,13 @@ exports.revokeLeave = async (req, res, next) => {
               remaining = remaining + :daysCount,
               updated_at = NOW()
           WHERE teacher_id = :teacherId
-            AND session_id = (
-              SELECT id FROM sessions
-              WHERE school_id = :schoolId
-              ORDER BY CASE WHEN is_current=true THEN 0 ELSE 1 END,
-                       start_date DESC
-              LIMIT 1
-            )
+            AND session_id = :sessionId
             AND leave_type = :leaveType;
         `, {
           replacements: {
             daysCount: leave.days_count,
             teacherId: leave.teacher_id,
-            schoolId,
+            sessionId: session.id,
             leaveType: leave.leave_type
           },
           transaction: t
@@ -2140,12 +2924,26 @@ exports.revokeLeave = async (req, res, next) => {
 exports.getLeaveBalances = async (req, res, next) => {
   try {
     const schoolId = req.user.school_id;
+    const currentSession = await getCurrentSession(schoolId);
+    const sessionId = currentSession?.id || 0;
+
+    if (sessionId) {
+      const [activeTeachers] = await sequelize.query(`
+        SELECT id FROM teachers
+        WHERE school_id = :schoolId AND is_active = true AND is_deleted = false;
+      `, { replacements: { schoolId } });
+
+      for (const t of activeTeachers) {
+        await ensureTeacherLeaveBalances(t.id, sessionId);
+      }
+    }
 
     const [balances] = await sequelize.query(`
       SELECT
         t.id AS teacher_id,
         CONCAT(t.first_name, ' ', t.last_name) AS name,
         t.employee_id,
+        t.is_active,
         JSON_AGG(
           JSON_BUILD_OBJECT(
             'leave_type', lb.leave_type,
@@ -2154,77 +2952,237 @@ exports.getLeaveBalances = async (req, res, next) => {
             'remaining', lb.remaining,
             'session_id', lb.session_id
           )
+          ORDER BY lb.leave_type ASC
         ) FILTER (WHERE lb.id IS NOT NULL) AS balances
       FROM teachers t
-      LEFT JOIN leave_balances lb ON lb.teacher_id = t.id
-      LEFT JOIN sessions s ON s.id = lb.session_id AND s.is_current = true
+      LEFT JOIN leave_balances lb ON lb.teacher_id = t.id AND lb.session_id = :sessionId
       WHERE t.school_id = :schoolId
         AND t.is_deleted = false
-      GROUP BY t.id, t.first_name, t.last_name, t.employee_id
-      ORDER BY t.first_name ASC;
-    `, { replacements: { schoolId } });
+      GROUP BY t.id, t.first_name, t.last_name, t.employee_id, t.is_active
+      ORDER BY t.first_name ASC, t.last_name ASC;
+    `, { replacements: { schoolId, sessionId } });
 
-    res.ok({ balances }, 'Teacher leave balances retrieved.');
+    res.ok({ balances, session_id: sessionId }, 'Teacher leave balances retrieved.');
   } catch (err) { next(err); }
 };
 
+const ALLOWED_LEAVE_TYPES = new Set(['casual', 'sick', 'emergency', 'earned', 'without_pay']);
+
+async function upsertTeacherLeaveQuota({ teacherId, sessionId, leaveType, totalAllowed = null, remaining = null, req, transaction }) {
+  const [[existing]] = await sequelize.query(`
+    SELECT id, used, total_allowed, remaining
+    FROM leave_balances
+    WHERE teacher_id = :teacherId AND session_id = :sessionId AND leave_type = :leaveType
+    LIMIT 1;
+  `, {
+    replacements: { teacherId, sessionId, leaveType },
+    transaction,
+  });
+
+  const currentUsed = Number(existing?.used || 0);
+  let nextTotal;
+  let nextRemaining;
+
+  if (remaining !== null && remaining !== undefined && remaining !== '') {
+    const remNum = Number(remaining);
+    if (!Number.isFinite(remNum) || remNum < 0) {
+      const err = new Error('remaining must be a non-negative number.');
+      err.status = 422;
+      throw err;
+    }
+    nextRemaining = remNum;
+    nextTotal = currentUsed + remNum;
+  } else {
+    const totNum = Number(totalAllowed);
+    if (!Number.isFinite(totNum) || totNum < 0) {
+      const err = new Error('total_allowed must be a non-negative number.');
+      err.status = 422;
+      throw err;
+    }
+    if (totNum < currentUsed) {
+      const err = new Error(`total_allowed (${totNum}) cannot be less than already used days (${currentUsed}).`);
+      err.status = 422;
+      throw err;
+    }
+    nextTotal = totNum;
+    nextRemaining = totNum - currentUsed;
+  }
+
+  const [[saved]] = await sequelize.query(`
+    INSERT INTO leave_balances (
+      teacher_id, session_id, leave_type, total_allowed, used, remaining, created_at, updated_at
+    )
+    VALUES (
+      :teacherId, :sessionId, :leaveType, :totalAllowed, :used, :remaining, NOW(), NOW()
+    )
+    ON CONFLICT (teacher_id, session_id, leave_type)
+    DO UPDATE SET
+      total_allowed = EXCLUDED.total_allowed,
+      remaining = EXCLUDED.remaining,
+      updated_at = NOW()
+    RETURNING id, teacher_id, session_id, leave_type, total_allowed, used, remaining;
+  `, {
+    replacements: {
+      teacherId,
+      sessionId,
+      leaveType,
+      totalAllowed: nextTotal,
+      used: currentUsed,
+      remaining: nextRemaining,
+    },
+    transaction,
+  });
+
+  await audit('leave_balances', saved.id, {
+    field: existing ? 'total_allowed' : 'created',
+    oldValue: existing ? existing.total_allowed : null,
+    newValue: nextTotal,
+    reason: `Admin ${existing ? 'updated' : 'created'} ${leaveType} leave quota (remaining=${nextRemaining}) for teacher ${teacherId}`,
+  }, req);
+
+  return saved;
+}
+
+async function resolveWritableLeaveContext(schoolId, sessionId) {
+  const targetSession = sessionId
+    ? await (async () => {
+        const [[row]] = await sequelize.query(
+          `SELECT id, status, is_locked FROM sessions WHERE id = :sessionId AND school_id = :schoolId LIMIT 1;`,
+          { replacements: { sessionId, schoolId } }
+        );
+        return row || null;
+      })()
+    : await getCurrentSession(schoolId);
+
+  if (!targetSession) {
+    const err = new Error('Session not found or unauthorized.');
+    err.status = 404;
+    throw err;
+  }
+  if (targetSession.status !== 'active' || targetSession.is_locked) {
+    const err = new Error(`Session is ${targetSession.status || 'inactive'}${targetSession.is_locked ? ' (locked)' : ''}. Cannot modify leave balance.`);
+    err.status = 422;
+    throw err;
+  }
+  return targetSession;
+}
+
+exports.createLeaveQuota = async (req, res, next) => {
+  const tx = await sequelize.transaction();
+  try {
+    const schoolId = req.user.school_id;
+    const { teacher_id, apply_to_all = false, leave_type, total_allowed = null, remaining = null, session_id = null } = req.body;
+
+    if (!leave_type || !ALLOWED_LEAVE_TYPES.has(leave_type)) {
+      await tx.rollback();
+      return res.fail('Valid leave_type (casual, sick, emergency, earned, without_pay) is required.', [], 422);
+    }
+    if ((remaining === null || remaining === undefined || remaining === '') && (total_allowed === null || total_allowed === undefined || total_allowed === '')) {
+      await tx.rollback();
+      return res.fail('Either remaining or total_allowed is required.', [], 422);
+    }
+
+    const sessionValid = await resolveWritableLeaveContext(schoolId, session_id);
+    const applyAll = Boolean(apply_to_all) || String(teacher_id) === 'all';
+
+    let targetTeacherIds = [];
+    if (applyAll) {
+      const [rows] = await sequelize.query(`
+        SELECT id FROM teachers
+        WHERE school_id = :schoolId AND is_active = true AND is_deleted = false;
+      `, { replacements: { schoolId }, transaction: tx });
+      targetTeacherIds = rows.map((r) => r.id);
+      if (!targetTeacherIds.length) {
+        await tx.rollback();
+        return res.fail('No active teachers found.', [], 404);
+      }
+    } else {
+      if (!teacher_id) {
+        await tx.rollback();
+        return res.fail('teacher_id is required when apply_to_all is false.', [], 422);
+      }
+      const [[teacherValid]] = await sequelize.query(`
+        SELECT id FROM teachers
+        WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false
+        LIMIT 1;
+      `, { replacements: { teacherId: Number(teacher_id), schoolId }, transaction: tx });
+      if (!teacherValid) {
+        await tx.rollback();
+        return res.fail('Active teacher not found or unauthorized.', [], 404);
+      }
+      targetTeacherIds = [teacherValid.id];
+    }
+
+    const updated = [];
+    for (const tid of targetTeacherIds) {
+      await ensureTeacherLeaveBalances(tid, sessionValid.id, tx);
+      const saved = await upsertTeacherLeaveQuota({
+        teacherId: tid,
+        sessionId: sessionValid.id,
+        leaveType: leave_type,
+        totalAllowed: total_allowed,
+        remaining,
+        req,
+        transaction: tx,
+      });
+      updated.push(saved);
+    }
+
+    await tx.commit();
+    res.ok(
+      { count: updated.length, balances: updated },
+      `Leave quota saved for ${updated.length} teacher${updated.length !== 1 ? 's' : ''}.`,
+      201
+    );
+  } catch (err) {
+    if (tx) await tx.rollback();
+    if (err.status) return res.fail(err.message, [], err.status);
+    next(err);
+  }
+};
+
 exports.updateLeaveBalance = async (req, res, next) => {
+  const tx = await sequelize.transaction();
   try {
     const { teacher_id } = req.params;
-    const { leave_type, total_allowed, session_id } = req.body;
+    const { leave_type, total_allowed = null, remaining = null, session_id = null } = req.body;
     const schoolId = req.user.school_id;
 
-    if (!leave_type || total_allowed == null || !session_id) {
-      return res.fail('leave_type, total_allowed and session_id are required.', [], 422);
+    if (!leave_type || !ALLOWED_LEAVE_TYPES.has(leave_type)) {
+      await tx.rollback();
+      return res.fail('Valid leave_type (casual, sick, emergency, earned, without_pay) is required.', [], 422);
+    }
+    if ((remaining === null || remaining === undefined || remaining === '') && (total_allowed === null || total_allowed === undefined || total_allowed === '')) {
+      await tx.rollback();
+      return res.fail('Either remaining or total_allowed is required.', [], 422);
     }
 
-    // Validate teacher exists in this school
     const [[teacherValid]] = await sequelize.query(`
-      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_deleted = false LIMIT 1;
-    `, { replacements: { teacherId: teacher_id, schoolId } });
-    if (!teacherValid) return res.fail('Teacher not found or unauthorized.', [], 404);
-
-    // Validate session exists in this school
-    const [[sessionValid]] = await sequelize.query(`
-      SELECT id, status, is_locked FROM sessions WHERE id = :sessionId AND school_id = :schoolId LIMIT 1;
-    `, { replacements: { sessionId: session_id, schoolId } });
-    if (!sessionValid) return res.fail('Session not found or unauthorized.', [], 404);
-
-    // Validate session is writable
-    if (sessionValid.status !== 'active' || sessionValid.is_locked) {
-      return res.fail(`Session is ${sessionValid.status || 'inactive'}${sessionValid.is_locked ? ' (locked)' : ''}. Cannot modify leave balance.`, [], 422);
+      SELECT id FROM teachers WHERE id = :teacherId AND school_id = :schoolId AND is_active = true AND is_deleted = false LIMIT 1;
+    `, { replacements: { teacherId: teacher_id, schoolId }, transaction: tx });
+    if (!teacherValid) {
+      await tx.rollback();
+      return res.fail('Active teacher not found or unauthorized.', [], 404);
     }
 
-    const [[balance]] = await sequelize.query(`
-      SELECT id, used FROM leave_balances
-      WHERE teacher_id = :teacher_id AND leave_type = :leave_type AND session_id = :session_id;
-    `, { replacements: { teacher_id, leave_type, session_id } });
+    const sessionValid = await resolveWritableLeaveContext(schoolId, session_id);
+    await ensureTeacherLeaveBalances(Number(teacher_id), sessionValid.id, tx);
 
-    if (!balance) return res.fail('Leave balance record not found.', [], 404);
-
-    const newRemaining = Math.max(0, Number(total_allowed) - Number(balance.used));
-
-    await sequelize.query(`
-      UPDATE leave_balances
-      SET total_allowed = :total_allowed,
-          remaining = :newRemaining,
-          updated_at = NOW()
-      WHERE id = :id;
-    `, {
-      replacements: {
-        total_allowed: Number(total_allowed),
-        newRemaining,
-        id: balance.id
-      }
+    const saved = await upsertTeacherLeaveQuota({
+      teacherId: Number(teacher_id),
+      sessionId: sessionValid.id,
+      leaveType: leave_type,
+      totalAllowed: total_allowed,
+      remaining,
+      req,
+      transaction: tx,
     });
 
-    await audit('leave_balances', balance.id, {
-      field: 'total_allowed',
-      oldValue: null,
-      newValue: total_allowed,
-      reason: `Admin updated ${leave_type} leave balance for teacher ${teacher_id}`,
-    }, req);
-
-    res.ok({ id: balance.id }, 'Leave balance updated.');
-  } catch (err) { next(err); }
+    await tx.commit();
+    res.ok({ id: saved.id, balance: saved }, 'Leave balance updated.');
+  } catch (err) {
+    if (tx) await tx.rollback();
+    if (err.status) return res.fail(err.message, [], err.status);
+    next(err);
+  }
 };

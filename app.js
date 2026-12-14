@@ -56,8 +56,11 @@ const corsOrigins = (() => {
     // Allow same-origin (no origin header) or explicitly allowed origins
     if (!origin || allowed.includes(origin)) return callback(null, true);
     
-    // In development, allow any localhost or 127.0.0.1 origin with any port
-    if (isDev && (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1'))) {
+    // In development, allow localhost, 127.0.0.1, or private LAN IP origins with any port
+    if (
+      isDev &&
+      /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d+)?$/.test(origin)
+    ) {
       return callback(null, true);
     }
     

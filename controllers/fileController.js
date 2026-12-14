@@ -13,14 +13,33 @@ async function getFileMetadata(safeFilename) {
   `, { replacements: { pattern } });
   if (notice) return { schoolId: notice.school_id, relativePath: notice.file_path };
 
-  // 2. Check teacher_notices
+  // 2. Check teacher_notices (teacher-posted OR admin-posted)
   const [[tNotice]] = await sequelize.query(`
-    SELECT t.school_id, tn.attachment_path AS file_path 
+    SELECT COALESCE(t.school_id, u.school_id) AS school_id, tn.attachment_path AS file_path 
     FROM teacher_notices tn 
-    JOIN teachers t ON t.id = tn.teacher_id 
+    LEFT JOIN teachers t ON t.id = tn.teacher_id 
+    LEFT JOIN users u ON u.id = tn.created_by_user_id
     WHERE tn.attachment_path LIKE :pattern LIMIT 1
   `, { replacements: { pattern } });
   if (tNotice) return { schoolId: tNotice.school_id, relativePath: tNotice.file_path };
+
+  // 2b. Check teacher_leaves supporting document
+  const [[leaveDoc]] = await sequelize.query(`
+    SELECT t.school_id, tl.document_path AS file_path
+    FROM teacher_leaves tl
+    JOIN teachers t ON t.id = tl.teacher_id
+    WHERE tl.document_path LIKE :pattern LIMIT 1
+  `, { replacements: { pattern } });
+  if (leaveDoc) return { schoolId: leaveDoc.school_id, relativePath: leaveDoc.file_path };
+
+  // 2c. Check student_correction_requests supporting document
+  const [[scrDoc]] = await sequelize.query(`
+    SELECT s.school_id, scr.supporting_document_path AS file_path
+    FROM student_correction_requests scr
+    JOIN students s ON s.id = scr.student_id
+    WHERE scr.supporting_document_path LIKE :pattern LIMIT 1
+  `, { replacements: { pattern } });
+  if (scrDoc) return { schoolId: scrDoc.school_id, relativePath: scrDoc.file_path };
 
   // 3. Check student_documents
   const [[sDoc]] = await sequelize.query(`
@@ -71,7 +90,24 @@ async function getFileMetadata(safeFilename) {
   `, { replacements: { pattern } });
   if (user) return { schoolId: user.school_id, relativePath: user.file_path };
 
-  // 9. Check applications
+  // 9. Check student_profiles photo_path
+  const [[studentProfile]] = await sequelize.query(`
+    SELECT s.school_id, sp.photo_path AS file_path
+    FROM student_profiles sp
+    JOIN students s ON s.id = sp.student_id
+    WHERE sp.photo_path LIKE :pattern
+    ORDER BY sp.is_current DESC, sp.id DESC
+    LIMIT 1
+  `, { replacements: { pattern } });
+  if (studentProfile) return { schoolId: studentProfile.school_id, relativePath: studentProfile.file_path };
+
+  // 10. Check schools logo_url
+  const [[school]] = await sequelize.query(`
+    SELECT id AS school_id, logo_url AS file_path FROM schools WHERE logo_url LIKE :pattern LIMIT 1
+  `, { replacements: { pattern } });
+  if (school) return { schoolId: school.school_id, relativePath: school.file_path };
+
+  // 11. Check applications
   const [[app]] = await sequelize.query(`
     SELECT school_id, student_data FROM applications WHERE student_data::text LIKE :pattern LIMIT 1
   `, { replacements: { pattern } });

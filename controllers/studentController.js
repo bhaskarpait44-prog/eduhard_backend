@@ -625,12 +625,19 @@ exports.getBulkIdCardsData = async (req, res, next) => {
 
     const [students] = await sequelize.query(`
       SELECT 
-        s.id, s.admission_no, s.first_name, s.last_name, sp.photo_path AS photo_url,
+        s.id, s.admission_no, s.first_name, s.last_name, s.date_of_birth, s.gender,
+        sp.photo_path AS photo_url,
+        sp.blood_group,
+        sp.father_name,
+        sp.guardian_name,
+        COALESCE(NULLIF(sp.emergency_contact, ''), NULLIF(sp.father_phone, ''), NULLIF(sp.phone, '')) AS emergency_contact,
         e.roll_number,
         c.name AS class_name,
+        c.stream AS class_stream,
         sec.name AS section_name,
         sess.name AS session_name,
-        sch.name AS school_name, sch.logo_url, sch.address AS school_address
+        sch.name AS school_name, sch.branch_name, sch.logo_url, sch.address AS school_address,
+        sch.phone AS school_phone, sch.principal_name
       FROM students s
       LEFT JOIN student_profiles sp ON sp.student_id = s.id AND sp.is_current = true
       JOIN enrollments e ON e.student_id = s.id
@@ -645,7 +652,11 @@ exports.getBulkIdCardsData = async (req, res, next) => {
         AND (:section_id IS NULL OR e.section_id = :section_id)
         AND e.session_id = :session_id
         AND e.status = 'active'
-      ORDER BY e.roll_number ASC, s.first_name ASC;
+      ORDER BY
+        sec.name ASC,
+        COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer ASC,
+        e.roll_number ASC,
+        s.first_name ASC;
     `, { 
       replacements: { 
         schoolId, 
@@ -730,12 +741,19 @@ exports.getIdCardData = async (req, res, next) => {
 
     const [[data]] = await sequelize.query(`
       SELECT
-        s.id, s.admission_no, s.first_name, s.last_name, sp.photo_path AS photo_url,
+        s.id, s.admission_no, s.first_name, s.last_name, s.date_of_birth, s.gender,
+        sp.photo_path AS photo_url,
+        sp.blood_group,
+        sp.father_name,
+        sp.guardian_name,
+        COALESCE(NULLIF(sp.emergency_contact, ''), NULLIF(sp.father_phone, ''), NULLIF(sp.phone, '')) AS emergency_contact,
         e.roll_number,
         c.name AS class_name,
+        c.stream AS class_stream,
         sec.name AS section_name,
         sess.name AS session_name,
-        sch.name AS school_name, sch.logo_url, sch.address AS school_address
+        sch.name AS school_name, sch.branch_name, sch.logo_url, sch.address AS school_address,
+        sch.phone AS school_phone, sch.principal_name
       FROM students s
       LEFT JOIN student_profiles sp ON sp.student_id = s.id AND sp.is_current = true
       LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
@@ -754,9 +772,109 @@ exports.getIdCardData = async (req, res, next) => {
 
 // ── Bulk Import Endpoints ──────────────────────────────────────────────────
 
+// ── Bulk Import Helpers ───────────────────────────────────────────────────
+const BULK_CASTE_VALUES = ['Gen', 'OBC', 'SC', 'ST'];
+const BULK_BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'unknown'];
+const BULK_MEDIA = ['English', 'Assamese'];
+
+function normalizeCasteValue(val) {
+  if (!val) return null;
+  const trimmed = String(val).trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === 'general') return 'Gen';
+  const match = BULK_CASTE_VALUES.find((c) => c.toLowerCase() === trimmed.toLowerCase());
+  return match || null;
+}
+
+async function buildClassSectionLookup(schoolId, sessionId = null) {
+  const [classes] = await sequelize.query(
+    `SELECT id, name, display_name, stream FROM classes WHERE school_id = :schoolId AND is_deleted = false ORDER BY order_number ASC`,
+    { replacements: { schoolId } }
+  );
+
+  const [sections] = await sequelize.query(`
+    SELECT
+      s.id,
+      s.name,
+      s.class_id,
+      s.capacity,
+      COUNT(e.id) FILTER (WHERE e.status = 'active' ${sessionId ? 'AND e.session_id = :sessionId' : ''})::int AS enrolled_count
+    FROM sections s
+    JOIN classes c ON c.id = s.class_id
+    LEFT JOIN enrollments e ON e.section_id = s.id
+    WHERE c.school_id = :schoolId AND s.is_deleted = false
+    GROUP BY s.id;
+  `, { replacements: { schoolId, sessionId } });
+
+  const sectionsByClassId = new Map();
+  sections.forEach((sec) => {
+    if (!sectionsByClassId.has(sec.class_id)) sectionsByClassId.set(sec.class_id, []);
+    sectionsByClassId.get(sec.class_id).push(sec);
+  });
+
+  return { classes, sectionsByClassId };
+}
+
+function resolveClassAndSection(lookup, rawClass, rawStream, rawSection) {
+  const clsInput = (rawClass || '').trim().toLowerCase();
+  const streamInput = (rawStream || '').trim().toLowerCase();
+  const secInput = (rawSection || '').trim().toLowerCase();
+
+  if (!clsInput) return { error: 'Admission class is required' };
+
+  // 1. Exact display_name match (e.g. "Class 11 (Science)")
+  let matched = lookup.classes.filter(
+    (c) => c.display_name && c.display_name.trim().toLowerCase() === clsInput
+  );
+
+  // 2. Name match (optionally narrowed by stream)
+  if (matched.length === 0) {
+    const byName = lookup.classes.filter((c) => c.name.trim().toLowerCase() === clsInput);
+    if (streamInput) {
+      matched = byName.filter((c) => (c.stream || 'regular').toLowerCase() === streamInput);
+      if (matched.length === 0 && byName.length > 0) {
+        const available = byName.map((c) => c.stream || 'regular').join(', ');
+        return { error: `Stream "${rawStream}" not found for "${rawClass}" (available: ${available})` };
+      }
+    } else {
+      matched = byName;
+    }
+  } else if (streamInput) {
+    matched = matched.filter((c) => (c.stream || 'regular').toLowerCase() === streamInput);
+  }
+
+  if (matched.length === 0) {
+    return { error: `Class "${rawClass}" not found` };
+  }
+  if (matched.length > 1) {
+    const streams = matched.map((c) => c.stream || 'regular').join(', ');
+    return { error: `Multiple streams exist for "${rawClass}" (${streams}) — specify the stream column or use e.g. "${matched[0].display_name || `${matched[0].name} (${matched[0].stream})`}"` };
+  }
+
+  const cls = matched[0];
+  if (!secInput) return { cls, error: 'Section is required' };
+
+  const classSections = lookup.sectionsByClassId.get(cls.id) || [];
+  const section = classSections.find((s) => s.name.trim().toLowerCase() === secInput);
+  if (!section) {
+    return { cls, error: `Section "${rawSection}" not found in class "${cls.display_name || cls.name}"` };
+  }
+
+  return { cls, section };
+}
+
 // ── GET /api/students/import/template ─────────────────────────────────────
 exports.downloadAdmissionTemplate = async (req, res, next) => {
   try {
+    const schoolId = req.user.school_id;
+    const [streams] = await sequelize.query(
+      `SELECT name FROM streams WHERE school_id = :schoolId ORDER BY id ASC`,
+      { replacements: { schoolId } }
+    );
+    const streamNames = streams.length > 0
+      ? streams.map((s) => s.name)
+      : ['regular', 'arts', 'commerce', 'science'];
+
     return res.ok({
       columns: [
         { key: 'first_name',      label: 'First Name *',      example: 'Rahul' },
@@ -765,9 +883,10 @@ exports.downloadAdmissionTemplate = async (req, res, next) => {
         { key: 'gender',          label: 'Gender *',          example: 'male' },
         { key: 'aadhar_no',       label: 'Aadhar No',         example: '123456789012' },
         { key: 'admission_class', label: 'Admission Class *', example: 'Class 1' },
+        { key: 'stream',          label: 'Stream',            example: 'regular' },
         { key: 'section',         label: 'Section *',         example: 'A' },
-        { key: 'admission_date',  label: 'Admission Date *',  example: '2024-04-01' },
-        { key: 'admission_no',    label: 'Admission No',      example: 'ADM-2024-0001' },
+        { key: 'admission_date',  label: 'Admission Date *',  example: '2026-04-01' },
+        { key: 'admission_no',    label: 'Admission No',      example: 'ADM-2026-0001' },
         { key: 'father_name',     label: 'Father Name *',     example: 'Vijay Sharma' },
         { key: 'father_phone',    label: 'Father Phone *',    example: '9876543210' },
         { key: 'parent_email',    label: 'Father Email (Parent Login) *', example: 'vijay@email.com' },
@@ -780,8 +899,7 @@ exports.downloadAdmissionTemplate = async (req, res, next) => {
         { key: 'address',         label: 'Address',           example: '123 Main St, Jorhat' },
         { key: 'blood_group',     label: 'Blood Group',       example: 'O+' },
         { key: 'religion',        label: 'Religion',          example: 'Hinduism' },
-        { key: 'caste',           label: 'Caste',             example: 'General' },
-        { key: 'previous_school', label: 'Previous School',   example: 'Little Angels' },
+        { key: 'caste',           label: 'Caste',             example: 'Gen' },
         { key: 'medium',          label: 'Medium',            example: 'English' },
         { key: 'is_hostel',       label: 'Hostel Required (Yes/No)', example: 'No' },
         { key: 'distance_km',     label: 'Distance from School (km)', example: '2.5' },
@@ -789,15 +907,17 @@ exports.downloadAdmissionTemplate = async (req, res, next) => {
       ],
       valid_values: {
         gender: ['male', 'female', 'other'],
-        blood_group: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'unknown'],
-        medium: ['English', 'Assamese'],
+        stream: streamNames,
+        blood_group: BULK_BLOOD_GROUPS,
+        caste: BULK_CASTE_VALUES,
+        medium: BULK_MEDIA,
       },
       notes: [
         'Fields marked * are required.',
         'Admission No will be auto-generated if left blank (ADM-YEAR-XXXX).',
-        'Admission Class and Section names must match exactly with existing records.',
-        'Admission Date will be used as the student\'s joined date.',
-        'Father Email (Parent Login) will be used to create the parent login credentials.',
+        'For classes with streams (e.g. Class 11, Class 12), set stream (arts/science/commerce) or use the display name like "Class 11 (Science)".',
+        'Admission Date (YYYY-MM-DD) will be used as the student\'s joined date.',
+        'Father Email (Parent Login) will be used to create or link the parent login account.',
       ],
     });
   } catch (err) { next(err); }
@@ -811,97 +931,146 @@ exports.previewAdmission = async (req, res, next) => {
 
     const results = [];
     const admissionNumbers = new Set();
+    const aadharsInFile = new Set();
+    const phonesInFile = new Set();
+    const emailsInFile = new Set();
+    const pendingPerSection = new Map();
 
-    // Cache classes and sections for performance
-    const [classes] = await sequelize.query(
-      `SELECT id, name FROM classes WHERE school_id = :schoolId AND is_deleted = false`,
+    const [[session]] = await sequelize.query(
+      `SELECT id FROM sessions WHERE school_id = :schoolId AND is_current = true LIMIT 1`,
       { replacements: { schoolId } }
     );
-    const classMap = new Map(classes.map(c => [c.name.toLowerCase(), c.id]));
+    const lookup = await buildClassSectionLookup(schoolId, session?.id || null);
 
-    const [sections] = await sequelize.query(
-      `SELECT s.id, s.name, s.class_id, c.name as class_name 
-       FROM sections s 
-       JOIN classes c ON c.id = s.class_id 
-       WHERE c.school_id = :schoolId AND s.is_deleted = false`,
+    // Preload existing unique values in one batch per table
+    const [existingStudents] = await sequelize.query(
+      `SELECT admission_no, aadhar_no FROM students WHERE school_id = :schoolId AND is_deleted = false`,
       { replacements: { schoolId } }
     );
-    const sectionMap = new Map(); // Key: "classname|sectionname"
-    sections.forEach(s => {
-      sectionMap.set(`${s.class_name.toLowerCase()}|${s.name.toLowerCase()}`, s.id);
-    });
+    const dbAdmSet = new Set(existingStudents.map((s) => s.admission_no).filter(Boolean));
+    const dbAadharSet = new Set(existingStudents.map((s) => s.aadhar_no).filter(Boolean));
+
+    const [existingProfiles] = await sequelize.query(`
+      SELECT sp.phone, LOWER(sp.email) AS email
+      FROM student_profiles sp
+      JOIN students s ON s.id = sp.student_id
+      WHERE s.school_id = :schoolId AND s.is_deleted = false AND sp.is_current = true
+    `, { replacements: { schoolId } });
+    const dbPhoneSet = new Set(existingProfiles.map((p) => p.phone).filter(Boolean));
+    const dbEmailSet = new Set(existingProfiles.map((p) => p.email).filter(Boolean));
+
+    const [existingUsers] = await sequelize.query(
+      `SELECT LOWER(email) AS email, role FROM users WHERE school_id = :schoolId`,
+      { replacements: { schoolId } }
+    );
+    const userRoleByEmail = new Map(existingUsers.map((u) => [u.email, u.role]));
 
     for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
+      const row = rows[i] || {};
       const rowNum = i + 1;
       const errors = [];
 
-      // Required fields
       if (!row.first_name?.trim()) errors.push('First name is required');
       if (!row.last_name?.trim()) errors.push('Last name is required');
       if (!row.date_of_birth) errors.push('Date of birth is required');
       else if (isNaN(Date.parse(row.date_of_birth))) errors.push('Invalid date of birth format (YYYY-MM-DD)');
-      
+
       if (!row.gender?.trim()) errors.push('Gender is required');
       else if (!['male', 'female', 'other'].includes(row.gender.trim().toLowerCase())) {
         errors.push('Invalid gender. Use male, female, or other');
       }
 
-      if (!row.admission_class?.trim()) errors.push('Admission class is required');
-      else if (!classMap.has(row.admission_class.trim().toLowerCase())) {
-        errors.push(`Class "${row.admission_class}" not found`);
-      }
-
-      if (!row.section?.trim()) errors.push('Section is required');
-      else if (row.admission_class?.trim() && !sectionMap.has(`${row.admission_class.trim().toLowerCase()}|${row.section.trim().toLowerCase()}`)) {
-        errors.push(`Section "${row.section}" not found in class "${row.admission_class}"`);
+      const resolved = resolveClassAndSection(lookup, row.admission_class, row.stream, row.section);
+      if (resolved.error) {
+        errors.push(resolved.error);
+      } else if (resolved.section) {
+        const secId = resolved.section.id;
+        const used = (resolved.section.enrolled_count || 0) + (pendingPerSection.get(secId) || 0);
+        if (resolved.section.capacity && used >= resolved.section.capacity) {
+          errors.push(`Section "${resolved.section.name}" in "${resolved.cls.display_name || resolved.cls.name}" is at full capacity (${resolved.section.capacity})`);
+        }
       }
 
       if (!row.admission_date) errors.push('Admission date is required');
       else if (isNaN(Date.parse(row.admission_date))) errors.push('Invalid admission date format (YYYY-MM-DD)');
 
-      // Father Phone & Parent Login Email (Mandatory)
       if (!row.father_name?.trim()) errors.push('Father name is required');
       if (!row.father_phone?.trim()) errors.push('Father phone is required');
-      
-      if (!row.parent_email?.trim()) errors.push('Father email (Parent Login) is required');
-      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.parent_email.trim())) {
+
+      const parentEmail = row.parent_email?.trim().toLowerCase() || '';
+      if (!parentEmail) errors.push('Father email (Parent Login) is required');
+      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parentEmail)) {
         errors.push('Invalid father email format');
-      }
-
-      // Optional: Blood Group
-      if (row.blood_group?.trim()) {
-        const bg = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'unknown'];
-        if (!bg.includes(row.blood_group.trim())) {
-          errors.push('Invalid blood group');
+      } else {
+        const existingRole = userRoleByEmail.get(parentEmail);
+        if (existingRole && existingRole !== 'parent') {
+          errors.push(`Parent email belongs to an existing ${existingRole} account`);
         }
       }
 
-      // Optional: Medium
-      if (row.medium?.trim()) {
-        if (!['English', 'Assamese'].includes(row.medium.trim())) {
-          errors.push('Invalid medium. Use English or Assamese');
+      const studentEmail = row.email?.trim().toLowerCase() || '';
+      if (studentEmail) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(studentEmail)) {
+          errors.push('Invalid student email format');
+        } else if (parentEmail && studentEmail === parentEmail) {
+          errors.push('Student email and parent email cannot be identical');
+        } else if (emailsInFile.has(studentEmail) || dbEmailSet.has(studentEmail)) {
+          errors.push('Student email already exists');
+        } else {
+          emailsInFile.add(studentEmail);
         }
       }
 
-      // Admission No uniqueness
+      const studentPhone = row.phone?.trim() || '';
+      if (studentPhone) {
+        if (phonesInFile.has(studentPhone) || dbPhoneSet.has(studentPhone)) {
+          errors.push('Student phone already exists');
+        } else {
+          phonesInFile.add(studentPhone);
+        }
+      }
+
+      const aadhar = row.aadhar_no?.trim() || '';
+      if (aadhar) {
+        if (aadharsInFile.has(aadhar) || dbAadharSet.has(aadhar)) {
+          errors.push('Aadhaar number already exists');
+        } else {
+          aadharsInFile.add(aadhar);
+        }
+      }
+
+      if (row.blood_group?.trim() && !BULK_BLOOD_GROUPS.includes(row.blood_group.trim())) {
+        errors.push('Invalid blood group');
+      }
+
+      if (row.caste?.trim() && !normalizeCasteValue(row.caste)) {
+        errors.push('Invalid caste. Use Gen, OBC, SC, or ST');
+      }
+
+      if (row.medium?.trim() && !BULK_MEDIA.includes(row.medium.trim())) {
+        errors.push('Invalid medium. Use English or Assamese');
+      }
+
       if (row.admission_no?.trim()) {
         const admNo = row.admission_no.trim();
         if (admissionNumbers.has(admNo)) {
           errors.push('Duplicate admission number in file');
         } else {
           admissionNumbers.add(admNo);
-          const [[exists]] = await sequelize.query(
-            `SELECT id FROM students WHERE school_id = :schoolId AND admission_no = :admNo AND is_deleted = false LIMIT 1`,
-            { replacements: { schoolId, admNo } }
-          );
-          if (exists) errors.push('Admission number already exists in database');
+          if (dbAdmSet.has(admNo)) {
+            errors.push('Admission number already exists in database');
+          }
         }
+      }
+
+      if (errors.length === 0 && resolved.section) {
+        const secId = resolved.section.id;
+        pendingPerSection.set(secId, (pendingPerSection.get(secId) || 0) + 1);
       }
 
       results.push({
         row_number: rowNum,
-        data: row,
+        data: resolved.cls ? { ...row, stream: resolved.cls.stream || 'regular' } : row,
         errors,
         is_valid: errors.length === 0,
       });
@@ -922,6 +1091,7 @@ exports.confirmAdmission = async (req, res, next) => {
   try {
     const { rows = [] } = req.body; // Valid rows from review
     const schoolId = req.user.school_id;
+    const importedBy = req.user.id;
 
     // Create job record
     const [[log]] = await sequelize.query(`
@@ -929,7 +1099,7 @@ exports.confirmAdmission = async (req, res, next) => {
         (school_id, import_type, total_rows, success_count, failed_count, status, imported_by, created_at, updated_at)
       VALUES (:schoolId, 'students', :total, 0, 0, 'processing', :userId, NOW(), NOW())
       RETURNING id;
-    `, { replacements: { schoolId, total: rows.length, userId: req.user.id } });
+    `, { replacements: { schoolId, total: rows.length, userId: importedBy } });
 
     const jobId = log.id;
 
@@ -938,221 +1108,304 @@ exports.confirmAdmission = async (req, res, next) => {
       let successCount = 0;
       const errorDetails = [];
 
-      // Find current active session
-      const [[session]] = await sequelize.query(
-        `SELECT id FROM sessions WHERE school_id = :schoolId AND is_current = true LIMIT 1`,
-        { replacements: { schoolId } }
-      );
+      try {
+        const [[session]] = await sequelize.query(
+          `SELECT id FROM sessions WHERE school_id = :schoolId AND is_current = true LIMIT 1`,
+          { replacements: { schoolId } }
+        );
 
-      if (!session) {
-        errorDetails.push({ row: 'GLOBAL', error: 'No active session found. Students admitted but NOT enrolled.' });
-      }
+        if (!session) {
+          errorDetails.push({ row: 'GLOBAL', error: 'No active session found. Students admitted but NOT enrolled.' });
+        }
 
-      // Cache classes and sections
-      const [classes] = await sequelize.query(
-        `SELECT id, name FROM classes WHERE school_id = :schoolId AND is_deleted = false`,
-        { replacements: { schoolId } }
-      );
-      const classMap = new Map(classes.map(c => [c.name.toLowerCase(), c.id]));
+        const lookup = await buildClassSectionLookup(schoolId, session?.id || null);
 
-      const [sections] = await sequelize.query(
-        `SELECT s.id, s.name, s.class_id, c.name as class_name 
-         FROM sections s 
-         JOIN classes c ON c.id = s.class_id 
-         WHERE c.school_id = :schoolId AND s.is_deleted = false`,
-        { replacements: { schoolId } }
-      );
-      const sectionMap = new Map();
-      sections.forEach(s => {
-        sectionMap.set(`${s.class_name.toLowerCase()}|${s.name.toLowerCase()}`, s.id);
-      });
-
-      for (const row of rows) {
-        const t = await sequelize.transaction();
-        try {
-          // 1. Resolve Admission No
-          let admNo = row.admission_no?.trim();
-          if (!admNo) {
-            // Lock the school record to serialize admission number generation
-            await sequelize.query(`SELECT id FROM schools WHERE id = :schoolId FOR UPDATE`, { 
-              replacements: { schoolId }, transaction: t 
-            });
-
-            const year = new Date(row.admission_date).getFullYear();
-            const [[seq]] = await sequelize.query(
-              `SELECT COUNT(*)::int + 1 as next_val FROM students WHERE school_id = :schoolId AND admission_no LIKE :pattern`,
-              { 
-                replacements: { schoolId, pattern: `ADM-${year}-%` },
-                transaction: t
-              }
-            );
-            admNo = `ADM-${year}-${String(seq.next_val).padStart(4, '0')}`;
-          }
-
-          // 2. Passwords
-          const rawPassword = generateStudentPassword();
-          const hash = await bcrypt.hash(rawPassword, 12);
-
-          // 3. Create Student
-          const [[student]] = await sequelize.query(`
-            INSERT INTO students (
-              school_id, admission_no, first_name, last_name, 
-              date_of_birth, gender, aadhar_no, password_hash, is_active, 
-              last_password_change, is_deleted, created_at, updated_at
-            )
-            VALUES (
-              :schoolId, :admNo, :firstName, :lastName, 
-              :dob, :gender, :aadhar_no, :hash, true, 
-              NOW(), false, NOW(), NOW()
-            )
-            RETURNING id;
-          `, {
-            replacements: {
-              schoolId, admNo, firstName: row.first_name.trim(), lastName: row.last_name.trim(),
-              dob: row.date_of_birth, gender: row.gender.trim().toLowerCase(), 
-              aadhar_no: row.aadhar_no || null, hash,
-            },
-            transaction: t,
-          });
-
-          // 4. Create Profile (v1)
-          const profileData = {
-            father_name: row.father_name || null,
-            father_phone: row.father_phone || null,
-            mother_name: row.mother_name || null,
-            mother_email: row.mother_email || null,
-            phone: row.phone || null, // Student's own phone
-            email: row.email || null, // Student's own email
-            address: row.address || null,
-            blood_group: row.blood_group || null,
-            religion: row.religion || null,
-            caste: row.caste || null,
-            previous_school: row.previous_school || null,
-            parent_email: row.parent_email?.trim().toLowerCase() || null,
-            guardian_phone: row.guardian_phone || null,
-            guardian_email: row.guardian_email || null,
-            medium: row.medium || null,
-            is_hostel: row.is_hostel ? (['yes', 'true', '1'].includes(row.is_hostel.trim().toLowerCase())) : false,
-            distance_km: row.distance_km ? parseFloat(row.distance_km) : null,
-            prev_attendance_days: row.prev_attendance_days ? parseInt(row.prev_attendance_days) : null
-          };
-
-          await profileVersioning.create({
-            studentId: student.id,
-            data: profileData,
-            changedBy: req.user.id,
-            changeReason: 'Bulk admission import',
-          }, { transaction: t });
-
-          // 5. Handle Parent User and Family
-          const parentEmail = profileData.parent_email;
-          if (parentEmail) {
-            let parentUserId;
-            const [[existingParent]] = await sequelize.query(
-              `SELECT id FROM users WHERE LOWER(email) = LOWER(:email) AND school_id = :schoolId LIMIT 1`,
-              { replacements: { email: parentEmail, schoolId }, transaction: t }
-            );
-
-            if (existingParent) {
-              parentUserId = existingParent.id;
-            } else {
-              const parentName = profileData.father_name || profileData.mother_name || `${row.last_name} Family`;
-              const [[newParent]] = await sequelize.query(`
-                INSERT INTO users (school_id, name, email, password_hash, role, is_active, created_at, updated_at)
-                VALUES (:schoolId, :name, :email, :hash, 'parent', true, NOW(), NOW())
-                RETURNING id;
-              `, {
-                replacements: { schoolId, name: parentName, email: parentEmail, hash: await bcrypt.hash(generateStudentPassword(), 12) },
-                transaction: t
-              });
-              parentUserId = newParent.id;
+        for (let idx = 0; idx < rows.length; idx++) {
+          const row = rows[idx] || {};
+          const rowLabel = row.admission_no?.trim() || `${row.first_name || ''} ${row.last_name || ''}`.trim() || `Row ${idx + 1}`;
+          const t = await sequelize.transaction();
+          try {
+            const resolved = resolveClassAndSection(lookup, row.admission_class, row.stream, row.section);
+            if (resolved.error) {
+              throw new Error(resolved.error);
             }
 
-            let familyId;
-            const [[existingFamily]] = await sequelize.query(
-              `SELECT id FROM families WHERE user_id = :parentUserId AND school_id = :schoolId LIMIT 1`,
-              { replacements: { parentUserId, schoolId }, transaction: t }
-            );
-
-            if (existingFamily) {
-              familyId = existingFamily.id;
-            } else {
-              const familyName = profileData.father_name || profileData.mother_name || `${row.last_name} Family`;
-              const [[newFamily]] = await sequelize.query(`
-                INSERT INTO families (school_id, user_id, family_name, primary_contact, phone, email, created_at, updated_at)
-                VALUES (:schoolId, :parentUserId, :familyName, :primaryContact, :phone, :email, NOW(), NOW())
-                RETURNING id;
-              `, {
-                replacements: { 
-                  schoolId, parentUserId, familyName, 
-                  primaryContact: familyName, phone: profileData.phone, email: parentEmail 
-                },
-                transaction: t
+            // 1. Resolve Admission No
+            let admNo = row.admission_no?.trim();
+            if (!admNo) {
+              await sequelize.query(`SELECT id FROM schools WHERE id = :schoolId FOR UPDATE`, {
+                replacements: { schoolId }, transaction: t,
               });
-              familyId = newFamily.id;
+
+              const parsedYear = new Date(row.admission_date).getFullYear();
+              const year = Number.isFinite(parsedYear) ? parsedYear : new Date().getFullYear();
+              const prefix = `ADM-${year}-`;
+              const [[maxRow]] = await sequelize.query(`
+                SELECT COALESCE(
+                  MAX(NULLIF(REGEXP_REPLACE(SUBSTRING(admission_no FROM LENGTH(:prefix) + 1), '\\D', '', 'g'), '')::integer),
+                  0
+                ) AS max_seq
+                FROM students
+                WHERE school_id = :schoolId AND admission_no LIKE :pattern;
+              `, {
+                replacements: { schoolId, prefix, pattern: `${prefix}%` },
+                transaction: t,
+              });
+              admNo = `${prefix}${String((maxRow?.max_seq || 0) + 1).padStart(4, '0')}`;
             }
 
-            await sequelize.query(`UPDATE students SET family_id = :familyId WHERE id = :studentId`, {
-              replacements: { familyId, studentId: student.id },
-              transaction: t
-            });
-          }
+            // 2. Passwords (cost 10 keeps batch imports fast without hitting polling timeouts)
+            const rawPassword = generateStudentPassword();
+            const hash = await bcrypt.hash(rawPassword, 10);
 
-          // 6. Create Enrollment
-          const classId = classMap.get(row.admission_class.trim().toLowerCase());
-          const sectionId = sectionMap.get(`${row.admission_class.trim().toLowerCase()}|${row.section.trim().toLowerCase()}`);
-
-          if (session && classId && sectionId) {
-            // Lock the section to serialize roll number assignment
-            await sequelize.query(`SELECT id FROM sections WHERE id = :sectionId FOR UPDATE`, {
-              replacements: { sectionId }, transaction: t
-            });
-
-            // Auto-assign roll number
-            const [[maxRoll]] = await sequelize.query(`
-              SELECT MAX(CAST(roll_number AS INTEGER)) AS max_roll
-              FROM enrollments
-              WHERE section_id = :sectionId
-                AND session_id = :sessionId
-                AND status = 'active'
-                AND roll_number ~ '^\\d+$';
-            `, { 
-              replacements: { sectionId, sessionId: session.id },
-              transaction: t
-            });
-            const rollNumber = String((parseInt(maxRoll?.max_roll) || 0) + 1);
-
-            const [[importedEnrollment]] = await sequelize.query(`
-              INSERT INTO enrollments
-                (student_id, session_id, class_id, section_id, stream, roll_number, joined_date,
-                 joining_type, status, created_at, updated_at)
-              VALUES
-                (:studentId, :sessionId, :classId, :sectionId, 'regular', :rollNumber, :joinedDate,
-                 'new_admission', 'active', NOW(), NOW())
+            // 3. Create Student
+            const [[student]] = await sequelize.query(`
+              INSERT INTO students (
+                school_id, admission_no, first_name, last_name,
+                date_of_birth, gender, aadhar_no, password_hash, is_active,
+                last_password_change, is_deleted, created_at, updated_at
+              )
+              VALUES (
+                :schoolId, :admNo, :firstName, :lastName,
+                :dob, :gender, :aadhar_no, :hash, true,
+                NOW(), false, NOW(), NOW()
+              )
               RETURNING id;
             `, {
               replacements: {
-                studentId: student.id,
-                sessionId: session.id,
-                classId,
-                sectionId,
-                rollNumber,
-                joinedDate: row.admission_date,
+                schoolId,
+                admNo,
+                firstName: row.first_name.trim(),
+                lastName: row.last_name.trim(),
+                dob: row.date_of_birth,
+                gender: row.gender.trim().toLowerCase(),
+                aadhar_no: row.aadhar_no?.trim() || null,
+                hash,
               },
               transaction: t,
             });
 
-            if (importedEnrollment?.id) {
-              await syncInvoicesForEnrollment(importedEnrollment.id, { transaction: t });
+            // 4. Create Profile (v1) — pass transaction INSIDE options object
+            const parentEmail = row.parent_email?.trim().toLowerCase() || null;
+            const profileData = {
+              father_name: row.father_name?.trim() || null,
+              father_phone: row.father_phone?.trim() || null,
+              mother_name: row.mother_name?.trim() || null,
+              mother_email: row.mother_email?.trim().toLowerCase() || null,
+              phone: row.phone?.trim() || null,
+              email: row.email?.trim().toLowerCase() || null,
+              address: row.address?.trim() || null,
+              blood_group: row.blood_group?.trim() || null,
+              religion: row.religion?.trim() || null,
+              caste: normalizeCasteValue(row.caste),
+              parent_email: parentEmail,
+              emergency_contact: row.father_phone?.trim() || row.phone?.trim() || null,
+              guardian_phone: row.guardian_phone?.trim() || null,
+              guardian_email: row.guardian_email?.trim().toLowerCase() || null,
+              medium: row.medium?.trim() || null,
+              is_hostel: row.is_hostel ? (['yes', 'true', '1'].includes(String(row.is_hostel).trim().toLowerCase())) : false,
+              distance_km: row.distance_km ? parseFloat(row.distance_km) : null,
+              prev_attendance_days: row.prev_attendance_days ? parseInt(row.prev_attendance_days, 10) : null,
+            };
+
+            await profileVersioning.create({
+              studentId: student.id,
+              data: profileData,
+              changedBy: importedBy,
+              changeReason: 'Bulk admission import',
+              transaction: t,
+            });
+
+            // 5. Handle Parent User and Family
+            if (parentEmail) {
+              let parentUserId;
+              const [[existingParent]] = await sequelize.query(
+                `SELECT id, role FROM users WHERE LOWER(email) = LOWER(:email) AND school_id = :schoolId LIMIT 1`,
+                { replacements: { email: parentEmail, schoolId }, transaction: t }
+              );
+
+              if (existingParent) {
+                if (existingParent.role !== 'parent') {
+                  throw new Error(`Parent email "${parentEmail}" is already used by a ${existingParent.role} account.`);
+                }
+                parentUserId = existingParent.id;
+              } else {
+                const parentName = profileData.father_name || profileData.mother_name || `${row.last_name} Family`;
+                const parentHash = await bcrypt.hash(generateStudentPassword(), 10);
+                const [[newParent]] = await sequelize.query(`
+                  INSERT INTO users (school_id, name, email, password_hash, role, is_active, created_at, updated_at)
+                  VALUES (:schoolId, :name, :email, :hash, 'parent', true, NOW(), NOW())
+                  RETURNING id;
+                `, {
+                  replacements: { schoolId, name: parentName, email: parentEmail, hash: parentHash },
+                  transaction: t,
+                });
+                parentUserId = newParent.id;
+              }
+
+              let familyId;
+              const [[existingFamily]] = await sequelize.query(
+                `SELECT id FROM families WHERE user_id = :parentUserId AND school_id = :schoolId LIMIT 1`,
+                { replacements: { parentUserId, schoolId }, transaction: t }
+              );
+
+              if (existingFamily) {
+                familyId = existingFamily.id;
+              } else {
+                const familyName = profileData.father_name || profileData.mother_name || `${row.last_name} Family`;
+                const [[newFamily]] = await sequelize.query(`
+                  INSERT INTO families (school_id, user_id, family_name, primary_contact, phone, email, created_at, updated_at)
+                  VALUES (:schoolId, :parentUserId, :familyName, :primaryContact, :phone, :email, NOW(), NOW())
+                  RETURNING id;
+                `, {
+                  replacements: {
+                    schoolId,
+                    parentUserId,
+                    familyName,
+                    primaryContact: familyName,
+                    phone: profileData.father_phone || profileData.phone,
+                    email: parentEmail,
+                  },
+                  transaction: t,
+                });
+                familyId = newFamily.id;
+              }
+
+              await sequelize.query(`UPDATE students SET family_id = :familyId WHERE id = :studentId`, {
+                replacements: { familyId, studentId: student.id },
+                transaction: t,
+              });
             }
+
+            // 6. Create Enrollment
+            if (session && resolved.cls && resolved.section) {
+              const classId = resolved.cls.id;
+              const sectionId = resolved.section.id;
+              const stream = resolved.cls.stream || 'regular';
+
+              await sequelize.query(`SELECT id FROM sections WHERE id = :sectionId FOR UPDATE`, {
+                replacements: { sectionId }, transaction: t,
+              });
+
+              const [[capCheck]] = await sequelize.query(`
+                SELECT s.capacity, COUNT(e.id)::int AS enrolled
+                FROM sections s
+                LEFT JOIN enrollments e ON e.section_id = s.id AND e.session_id = :sessionId AND e.status = 'active'
+                WHERE s.id = :sectionId
+                GROUP BY s.id;
+              `, { replacements: { sectionId, sessionId: session.id }, transaction: t });
+
+              if (capCheck?.capacity && capCheck.enrolled >= capCheck.capacity) {
+                throw new Error(`Section "${resolved.section.name}" is at full capacity (${capCheck.capacity}).`);
+              }
+
+              const [[maxRoll]] = await sequelize.query(`
+                SELECT MAX(CAST(roll_number AS INTEGER)) AS max_roll
+                FROM enrollments
+                WHERE section_id = :sectionId
+                  AND session_id = :sessionId
+                  AND status = 'active'
+                  AND roll_number ~ '^\\d+$';
+              `, {
+                replacements: { sectionId, sessionId: session.id },
+                transaction: t,
+              });
+              const rollNumber = String((parseInt(maxRoll?.max_roll, 10) || 0) + 1);
+
+              const [[importedEnrollment]] = await sequelize.query(`
+                INSERT INTO enrollments
+                  (student_id, session_id, class_id, section_id, stream, roll_number, joined_date,
+                   joining_type, status, created_at, updated_at)
+                VALUES
+                  (:studentId, :sessionId, :classId, :sectionId, :stream, :rollNumber, :joinedDate,
+                   'fresh', 'active', NOW(), NOW())
+                RETURNING id;
+              `, {
+                replacements: {
+                  studentId: student.id,
+                  sessionId: session.id,
+                  classId,
+                  sectionId,
+                  stream,
+                  rollNumber,
+                  joinedDate: row.admission_date,
+                },
+                transaction: t,
+              });
+
+              // Assign core subjects for this class
+              await sequelize.query(`
+                INSERT INTO student_subjects
+                  (student_id, session_id, subject_id, is_core, is_active, created_by, updated_by, created_at, updated_at)
+                SELECT
+                  :studentId,
+                  :sessionId,
+                  sub.id,
+                  true,
+                  true,
+                  :userId,
+                  :userId,
+                  NOW(),
+                  NOW()
+                FROM subjects sub
+                WHERE sub.class_id = :classId
+                  AND sub.is_core = true
+                  AND COALESCE(sub.is_deleted, false) = false
+                ON CONFLICT DO NOTHING;
+              `, {
+                replacements: { studentId: student.id, sessionId: session.id, classId, userId: importedBy },
+                transaction: t,
+              });
+
+              if (importedEnrollment?.id) {
+                await syncInvoicesForEnrollment(importedEnrollment.id, { transaction: t });
+              }
+            }
+
+            await writeAuditLog(sequelize, {
+              tableName: 'students',
+              recordId: student.id,
+              schoolId,
+              changes: [
+                { field: 'admission_no', oldValue: null, newValue: admNo },
+                { field: 'status', oldValue: null, newValue: 'active' },
+              ],
+              changedBy: importedBy,
+              reason: `Bulk admission import: ${row.first_name.trim()} ${row.last_name.trim()} (${admNo})`,
+            }, t);
+
+            await t.commit();
+            successCount++;
+          } catch (err) {
+            await t.rollback();
+            errorDetails.push({ row: rowLabel, error: err.message });
           }
 
-          await t.commit();
-          successCount++;
-        } catch (err) {
-          await t.rollback();
-          errorDetails.push({ row: row.admission_no || `${row.first_name} ${row.last_name}`, error: err.message });
+          // Update incremental progress periodically
+          if ((idx + 1) % 5 === 0 || idx === rows.length - 1) {
+            await sequelize.query(`
+              UPDATE bulk_import_logs SET
+                success_count = :success,
+                failed_count = :failed,
+                updated_at = NOW()
+              WHERE id = :id;
+            `, {
+              replacements: {
+                id: jobId,
+                success: successCount,
+                failed: (idx + 1) - successCount,
+              },
+            }).catch(() => {});
+          }
         }
+
+        if (successCount > 0) {
+          invalidateCache(schoolId, '/api/students*');
+          invalidateCache(schoolId, '/api/classes*');
+          invalidateCache(schoolId, '/api/dashboard*');
+        }
+      } catch (outerErr) {
+        errorDetails.push({ row: 'GLOBAL', error: outerErr.message || 'Bulk import failed unexpectedly' });
       }
 
       // Update log completion
@@ -1161,7 +1414,7 @@ exports.confirmAdmission = async (req, res, next) => {
           success_count = :success,
           failed_count = :failed,
           error_details = :errors,
-          status = 'completed',
+          status = :status,
           updated_at = NOW()
         WHERE id = :id;
       `, {
@@ -1170,6 +1423,7 @@ exports.confirmAdmission = async (req, res, next) => {
           success: successCount,
           failed: rows.length - successCount,
           errors: JSON.stringify(errorDetails),
+          status: successCount === 0 && rows.length > 0 ? 'failed' : 'completed',
         },
       });
     });
@@ -2042,39 +2296,31 @@ exports.uploadPhoto = async (req, res, next) => {
     if (!req.file) return res.fail('No photo uploaded.', [], 422);
 
     const photoPath = req.file.path.replace(/\\/g, '/');
+    const studentId = parseInt(id, 10);
 
     if (student.profile_id) {
-      await sequelize.query(`
-        UPDATE student_profiles
-        SET photo_path = :photoPath, updated_at = NOW()
-        WHERE id = :profileId;
-      `, { replacements: { photoPath, profileId: student.profile_id } });
+      await profileVersioning.update({
+        studentId,
+        newData: { photo_path: photoPath },
+        changedBy: req.user.id,
+        changeReason: 'Updated student passport photo from profile page',
+        ipAddress: req.ip,
+        deviceInfo: req.get('user-agent'),
+      });
     } else {
-      await sequelize.query(`
-        INSERT INTO student_profiles (student_id, version_number, is_current, photo_path, created_at, updated_at)
-        VALUES (:id, 1, true, :photoPath, NOW(), NOW());
-      `, { replacements: { id, photoPath } });
+      await profileVersioning.create({
+        studentId,
+        data: { photo_path: photoPath },
+        changedBy: req.user.id,
+        changeReason: 'Initial profile created on passport photo upload',
+      });
     }
 
     if (student.old_photo_path && student.old_photo_path !== photoPath) {
       try { fs.unlinkSync(student.old_photo_path); } catch (e) {}
     }
 
-    invalidateCache(schoolId, '/api/students');
-    invalidateCache(schoolId, `/api/students/${id}`);
-
-    try {
-      await writeAuditLog(sequelize, {
-        tableName: 'student_profiles',
-        recordId: parseInt(id, 10),
-        schoolId,
-        changes: { field: 'photo_path', oldValue: student.old_photo_path || null, newValue: photoPath },
-        changedBy: req.user.id,
-        reason: 'Updated student passport photo from profile page',
-        ipAddress: req.ip,
-        deviceInfo: req.get('user-agent'),
-      });
-    } catch (e) {}
+    invalidateCache(schoolId, '/api/students*');
 
     res.ok({ photo_path: photoPath }, 'Passport photo updated successfully.');
   } catch (err) {

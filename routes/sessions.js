@@ -56,10 +56,15 @@ router.get('/:id/holidays',      requireAdminOrTeacherOrAccountant, [param('id')
 
 router.post('/:id/holidays',  requireAdmin, [
   param('id').isInt(),
-  body('holiday_date').isDate().withMessage('Valid holiday_date required'),
+  body('holiday_date').optional({ values: 'falsy' }).isDate().withMessage('Valid holiday_date required'),
   body('end_date').optional({ values: 'falsy' }).isDate().withMessage('Valid end_date required'),
   body('name').trim().notEmpty().withMessage('Holiday name required').isLength({ max: 150 }).withMessage('Holiday name cannot exceed 150 characters'),
   body('type').isIn(['national', 'regional', 'school']).withMessage('Invalid holiday type'),
+  body('skip_existing').optional().isBoolean().withMessage('skip_existing must be a boolean'),
+  body('recurrence').optional({ values: 'null' }).isObject().withMessage('recurrence must be an object'),
+  body('recurrence.weekday').if(body('recurrence').exists()).isInt({ min: 0, max: 6 }).withMessage('recurrence.weekday must be 0 (Sun) to 6 (Sat)'),
+  body('recurrence.occurrences').if(body('recurrence').exists()).isArray({ min: 1, max: 6 }).withMessage('recurrence.occurrences must be a non-empty array'),
+  body('recurrence.occurrences.*').if(body('recurrence').exists()).custom((val) => val === 'last' || (Number.isInteger(Number(val)) && Number(val) >= 1 && Number(val) <= 5)).withMessage('Each occurrence must be 1-5 or "last"'),
 ], validate, ctrl.addHoliday);
 
 router.delete('/:id/holidays/:holidayId', requireAdmin, [

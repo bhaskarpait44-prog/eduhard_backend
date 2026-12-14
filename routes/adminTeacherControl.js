@@ -39,12 +39,19 @@ router.get('/overview', ctrl.overview);
 router.get('/teachers', ctrl.teachers);
 
 router.get('/assignments', ctrl.assignments);
+router.get('/assignments/subjects', ctrl.schoolSubjectsCatalog);
 router.post('/assignments', ctrl.createAssignment);
+router.post('/assignments/bulk-classes', ctrl.createCrossClassAssignments);
+router.post('/assignments/copy-section', ctrl.copySectionAssignments);
 router.patch('/assignments/:id', ctrl.updateAssignment);
 router.delete('/assignments/:id', ctrl.deleteAssignment);
 
+router.get('/timetable/config', ctrl.getTimetableConfig);
+router.put('/timetable/config', ctrl.updateTimetableConfig);
 router.get('/timetable', ctrl.timetable);
 router.post('/timetable', ctrl.createTimetableSlot);
+router.post('/timetable/swap', ctrl.swapTimetableSlots);
+router.post('/timetable/copy-day', ctrl.copyTimetableDay);
 router.patch('/timetable/:id', ctrl.updateTimetableSlot);
 router.delete('/timetable/:id', ctrl.deleteTimetableSlot);
 
@@ -76,6 +83,7 @@ router.patch('/notices/:id', upload.single('attachment'), ctrl.updateNotice);
 
 // Leaves — specific routes MUST come before wildcard /:id routes (Bug #1 fix)
 router.get('/leave/balances', ctrl.getLeaveBalances);
+router.post('/leave/balances', ctrl.createLeaveQuota);
 router.patch('/leave/balances/:teacher_id', ctrl.updateLeaveBalance);
 router.patch('/leave/:id/revoke', ctrl.revokeLeave);
 

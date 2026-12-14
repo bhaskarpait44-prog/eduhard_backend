@@ -97,9 +97,12 @@ function canManage(caller, targetRole) {
 
 // ── GET /api/admin/users ──────────────────────────────────────────────────
 const USER_LIST_SORT_COLUMNS = {
-  created_at : 'created_at',
-  name       : 'LOWER(name)',
-  role       : 'LOWER(role)',
+  created_at   : 'created_at',
+  name         : 'LOWER(name)',
+  role         : 'LOWER(role)',
+  employee_id  : "LOWER(COALESCE(employee_id, ''))",
+  department   : "LOWER(COALESCE(department, ''))",
+  joining_date : 'joining_date',
 };
 
 exports.list = async (req, res, next) => {
@@ -108,6 +111,7 @@ exports.list = async (req, res, next) => {
       search,
       role,
       status,
+      department,
       sortBy = 'created_at',
       sortOrder = 'desc',
       page = 1,
@@ -124,6 +128,7 @@ exports.list = async (req, res, next) => {
       schoolId,
       role: role || null,
       status: status || null,
+      department: department ? String(department).trim() : null,
       search: `%${search || ''}%`,
       limit: parsedPerPage,
       offset,
@@ -143,11 +148,16 @@ exports.list = async (req, res, next) => {
           u.employee_id,
           u.department,
           u.designation,
+          u.joining_date,
+          u.highest_qualification,
+          u.specialization,
+          u.years_of_experience,
           u.phone,
           u.profile_photo,
           u.force_password_change,
           u.created_at,
           COUNT(DISTINCT up.id)::int AS permission_count,
+          0::int AS assignment_count,
           creator.name AS created_by_name
         FROM users u
         LEFT JOIN user_permissions up ON up.user_id = u.id
@@ -171,14 +181,20 @@ exports.list = async (req, res, next) => {
           t.employee_id,
           t.department,
           t.designation,
+          t.joining_date,
+          t.highest_qualification,
+          t.specialization,
+          t.years_of_experience,
           t.phone,
           t.profile_photo,
           t.force_password_change,
           t.created_at,
           COUNT(DISTINCT tp.id)::int AS permission_count,
+          COUNT(DISTINCT ta.id) FILTER (WHERE ta.is_active = true)::int AS assignment_count,
           NULL AS created_by_name
         FROM teachers t
         LEFT JOIN teacher_permissions tp ON tp.teacher_id = t.id
+        LEFT JOIN teacher_assignments ta ON ta.teacher_id = t.id
         WHERE t.school_id = :schoolId
           AND t.is_deleted = false
         GROUP BY t.id
@@ -192,10 +208,18 @@ exports.list = async (req, res, next) => {
             OR (:status = 'inactive' AND is_active = false)
           )
           AND (
+            :department IS NULL
+            OR LOWER(COALESCE(department, '')) = LOWER(:department)
+          )
+          AND (
             :search = '%%'
             OR name ILIKE :search
             OR COALESCE(email, '') ILIKE :search
             OR COALESCE(employee_id, '') ILIKE :search
+            OR COALESCE(phone, '') ILIKE :search
+            OR COALESCE(department, '') ILIKE :search
+            OR COALESCE(designation, '') ILIKE :search
+            OR COALESCE(highest_qualification, '') ILIKE :search
           )
       ),
       filtered_accounts AS (
@@ -215,7 +239,7 @@ exports.list = async (req, res, next) => {
       ${baseCte}
       SELECT *
       FROM filtered_accounts
-      ORDER BY ${orderExpr} ${orderDir}, uid ASC
+      ORDER BY ${orderExpr} ${orderDir} NULLS LAST, uid ASC
       LIMIT :limit OFFSET :offset;
     `, { replacements });
 
@@ -229,8 +253,18 @@ exports.list = async (req, res, next) => {
     const [statusCounts] = await sequelize.query(`
       ${baseCte}
       SELECT is_active, COUNT(*)::int AS cnt
-      FROM filtered_accounts
+      FROM portal_accounts
+      WHERE (:role IS NULL OR role = :role)
       GROUP BY is_active;
+    `, { replacements });
+
+    const [departmentsRows] = await sequelize.query(`
+      ${baseCte}
+      SELECT DISTINCT TRIM(department) AS department
+      FROM portal_accounts
+      WHERE (:role IS NULL OR role = :role)
+        AND NULLIF(TRIM(COALESCE(department, '')), '') IS NOT NULL
+      ORDER BY department ASC;
     `, { replacements });
 
     // Fetch online status from Redis efficiently using a pipeline
@@ -265,6 +299,7 @@ exports.list = async (req, res, next) => {
         acc[s.is_active ? 'active' : 'inactive'] = parseInt(s.cnt);
         return acc;
       }, { active: 0, inactive: 0 }),
+      departments: departmentsRows.map(d => d.department),
     });
   } catch (err) { next(err); }
 };

@@ -307,17 +307,50 @@ exports.activate = async (req, res, next) => {
   }
 };
 
+const toIsoDateStr = (val) => (
+  typeof val === 'string' ? val.slice(0, 10) : new Date(val).toISOString().slice(0, 10)
+);
+
+/**
+ * Generates YYYY-MM-DD dates in [startDateStr, endDateStr] matching an optional
+ * weekday-of-month recurrence rule ({ weekday: 0..6, occurrences: [1..5 | 'last'] }).
+ */
+const generateHolidayDates = ({ startDateStr, endDateStr, recurrence }) => {
+  const dates = [];
+  const start = new Date(`${startDateStr}T00:00:00Z`);
+  const end = new Date(`${endDateStr}T00:00:00Z`);
+  const occSet = recurrence
+    ? new Set(recurrence.occurrences.map((v) => (v === 'last' ? 'last' : Number(v))))
+    : null;
+  const targetWeekday = recurrence ? Number(recurrence.weekday) : null;
+
+  const curr = new Date(start);
+  while (curr <= end) {
+    if (!recurrence) {
+      dates.push(curr.toISOString().slice(0, 10));
+    } else if (curr.getUTCDay() === targetWeekday) {
+      const dayOfMonth = curr.getUTCDate();
+      const nth = Math.floor((dayOfMonth - 1) / 7) + 1;
+      const nextWeek = new Date(Date.UTC(curr.getUTCFullYear(), curr.getUTCMonth(), dayOfMonth + 7));
+      const isLast = nextWeek.getUTCMonth() !== curr.getUTCMonth();
+
+      if (occSet.has(nth) || (isLast && occSet.has('last'))) {
+        dates.push(curr.toISOString().slice(0, 10));
+      }
+    }
+    curr.setUTCDate(curr.getUTCDate() + 1);
+  }
+  return dates;
+};
+
 // ── POST /api/sessions/:id/holidays ─────────────────────────────────────────
 exports.addHoliday = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { holiday_date, end_date, name, type } = req.body;
+    const { holiday_date, end_date, name, type, recurrence, skip_existing } = req.body;
 
-    const startDateStr = holiday_date;
-    const endDateStr = end_date || holiday_date;
-
-    if (new Date(endDateStr) < new Date(startDateStr)) {
-      return res.fail('End date must be on or after start date.', [], 400);
+    if (!recurrence && !holiday_date) {
+      return res.fail('holiday_date is required when recurrence is not provided.', [], 400);
     }
 
     const result = await sequelize.transaction(async (t) => {
@@ -336,26 +369,28 @@ exports.addHoliday = async (req, res, next) => {
         throw { name: 'CustomError', message: `Cannot add holiday: session must be active and unlocked (current status: ${session.status}).`, status: 400 };
       }
 
-      // Generate date range
-      const dates = [];
-      const start = new Date(startDateStr);
-      const end = new Date(endDateStr);
-      start.setUTCHours(0, 0, 0, 0);
-      end.setUTCHours(0, 0, 0, 0);
-      
-      let curr = new Date(start);
-      while (curr <= end) {
-        dates.push(curr.toISOString().slice(0, 10));
-        curr.setUTCDate(curr.getUTCDate() + 1);
+      const sessionStartStr = toIsoDateStr(session.start_date);
+      const sessionEndStr = toIsoDateStr(session.end_date);
+      const startDateStr = holiday_date ? toIsoDateStr(holiday_date) : sessionStartStr;
+      const endDateStr = end_date
+        ? toIsoDateStr(end_date)
+        : (recurrence ? sessionEndStr : startDateStr);
+
+      if (endDateStr < startDateStr) {
+        throw { name: 'CustomError', message: 'End date must be on or after start date.', status: 400 };
       }
 
-      // Validate all dates in the range
-      const sessionStart = new Date(session.start_date);
-      const sessionEnd = new Date(session.end_date);
+      // Generate date range (single, contiguous range, or recurring pattern)
+      const dates = generateHolidayDates({ startDateStr, endDateStr, recurrence });
+
+      if (dates.length === 0) {
+        throw { name: 'CustomError', message: 'No matching dates found in the selected range.', status: 400 };
+      }
+
+      // Validate all dates in the range fall within the session window
       for (const d of dates) {
-        const dObj = new Date(d);
-        if (dObj < sessionStart || dObj > sessionEnd) {
-          throw { name: 'CustomError', message: `Holiday date (${d}) must be between session start (${session.start_date}) and end (${session.end_date}).`, status: 400 };
+        if (d < sessionStartStr || d > sessionEndStr) {
+          throw { name: 'CustomError', message: `Holiday date (${d}) must be between session start (${sessionStartStr}) and end (${sessionEndStr}).`, status: 400 };
         }
       }
 
@@ -364,15 +399,31 @@ exports.addHoliday = async (req, res, next) => {
         SELECT holiday_date FROM session_holidays WHERE session_id = :sessionId AND holiday_date IN (:dates);
       `, { replacements: { sessionId: id, dates }, transaction: t });
 
+      const existingSet = new Set(existingHolidays.map((h) => toIsoDateStr(h.holiday_date)));
+      let datesToInsert = dates;
+      let skippedDates = [];
+
       if (existingHolidays.length > 0) {
-        const dupStr = existingHolidays.map(h => h.holiday_date).join(', ');
-        throw { name: 'CustomError', message: `Holiday already exists for these dates: ${dupStr}`, status: 400 };
+        if (skip_existing) {
+          datesToInsert = dates.filter((d) => !existingSet.has(d));
+          skippedDates = dates.filter((d) => existingSet.has(d));
+          if (datesToInsert.length === 0) {
+            throw {
+              name: 'CustomError',
+              message: `All ${skippedDates.length} matching date(s) already have holidays declared.`,
+              status: 400,
+            };
+          }
+        } else {
+          const dupStr = Array.from(existingSet).sort().join(', ');
+          throw { name: 'CustomError', message: `Holiday already exists for these dates: ${dupStr}`, status: 400 };
+        }
       }
 
       const createdHolidays = [];
       let totalAffectedRecords = 0;
 
-      for (const d of dates) {
+      for (const d of datesToInsert) {
         // Check if attendance already marked
         const [[existingAttendance]] = await sequelize.query(`
           SELECT COUNT(*) AS cnt FROM attendance a
@@ -418,13 +469,19 @@ exports.addHoliday = async (req, res, next) => {
       return {
         holiday      : createdHolidays[0], // backward compatibility
         holidays     : createdHolidays,
+        skippedDates,
         retroactive  : totalAffectedRecords > 0 ? { affectedCount: totalAffectedRecords } : null
       };
     });
 
+    const count = result.holidays.length;
+    const baseMsg = count === 1
+      ? 'Holiday added.'
+      : `${count} holidays added${result.skippedDates.length ? ` (${result.skippedDates.length} existing skipped)` : ''}.`;
+
     res.ok(result, result.retroactive
-      ? `Holiday added. ${result.retroactive.affectedCount} attendance record(s) updated retroactively.`
-      : 'Holiday added.'
+      ? `${baseMsg} ${result.retroactive.affectedCount} attendance record(s) updated retroactively.`
+      : baseMsg
     , 201);
     invalidateCache(req.user.school_id, '/api/sessions*');
     invalidateCache(req.user.school_id, '/api/dashboard*');

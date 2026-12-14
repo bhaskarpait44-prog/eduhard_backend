@@ -1,9 +1,9 @@
 'use strict';
-const PDFDocument = require('pdfkit');
 const sequelize = require('../config/database');
 const { Class, Section, Subject, Teacher } = require('../models');
 const { writeAuditLog, diffFields } = require('../utils/writeAuditLog');
 const { invalidateCache, invalidateClassCache } = require('../middlewares/cache');
+const { formatClassTitle, streamClassCardsPdf, streamClassRosterPdf } = require('../utils/classPdf');
 
 // ── Audit context helper ──────────────────────────────────────────────────
 const auditCtx = (req) => ({
@@ -31,26 +31,6 @@ function safeFileName(value, fallback = 'class-students') {
     .replace(/-+/g, '-')
     .replace(/(^-)|(-$)/g, '')
     .toLowerCase() || fallback;
-}
-
-function drawLabelValue(doc, label, value, x, y, width) {
-  doc
-    .font('Helvetica-Bold')
-    .fontSize(9)
-    .fillColor('#475569')
-    .text(label, x, y, { width });
-
-  doc
-    .font('Helvetica')
-    .fontSize(10)
-    .fillColor('#0f172a')
-    .text(value || '--', x, y + 12, { width });
-}
-
-function ensurePdfSpace(doc, neededHeight) {
-  const marginBottom = doc.page.margins?.bottom || 20;
-  if (doc.y + neededHeight <= doc.page.height - marginBottom) return;
-  doc.addPage();
 }
 
 function normalizeStream(value) {
@@ -639,7 +619,7 @@ exports.studentsPdf = async (req, res, next) => {
 
     const cls = await Class.findOne({
       where: { id: classId, school_id: schoolId },
-      attributes: ['id', 'name', 'display_name'],
+      attributes: ['id', 'name', 'display_name', 'stream'],
     });
 
     if (!cls) return res.fail('Class not found.', [], 404);
@@ -659,7 +639,7 @@ exports.studentsPdf = async (req, res, next) => {
     }
 
     const [[school]] = await sequelize.query(
-      `SELECT name FROM schools WHERE id = :schoolId LIMIT 1`,
+      `SELECT name, address, phone FROM schools WHERE id = :schoolId LIMIT 1`,
       { replacements: { schoolId } }
     );
 
@@ -672,6 +652,7 @@ exports.studentsPdf = async (req, res, next) => {
         s.admission_no,
         s.first_name,
         s.last_name,
+        sp.father_name,
         e.roll_number,
         COALESCE(
           ARRAY_AGG(sub.name ORDER BY sub.order_number, sub.name) FILTER (WHERE sub.id IS NOT NULL),
@@ -684,6 +665,7 @@ exports.studentsPdf = async (req, res, next) => {
        AND e.class_id = :classId
        AND e.session_id = :sessionId
        AND e.status = 'active'
+      LEFT JOIN student_profiles sp ON sp.student_id = s.id AND sp.is_current = true
       JOIN classes c ON c.id = e.class_id
       JOIN sections sec ON sec.id = e.section_id
       JOIN sessions sess ON sess.id = e.session_id
@@ -697,7 +679,7 @@ exports.studentsPdf = async (req, res, next) => {
         ${requestedSectionId ? 'AND e.section_id = :sectionId' : ''}
       GROUP BY
         c.name, sec.name, sess.name,
-        s.id, s.admission_no, s.first_name, s.last_name, e.roll_number
+        s.id, s.admission_no, s.first_name, s.last_name, sp.father_name, e.roll_number
       ORDER BY
         sec.name ASC,
         COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer ASC,
@@ -712,173 +694,19 @@ exports.studentsPdf = async (req, res, next) => {
       },
     });
 
-    const fileBase = safeFileName(`${cls.name}-student-list`);
-    const filename = `${fileBase}.pdf`;
+    const sectionLabel = requestedSectionId
+      ? `Section: ${rows[0]?.section_name || requestedSectionId}`
+      : 'All Sections';
+    const fileBase = safeFileName(`${formatClassTitle(cls)}-student-cards`);
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
-    const doc = new PDFDocument({
-      size: 'A4',
-      margins: { top: 40, left: 40, right: 40, bottom: 10 },
-      bufferPages: true,
+    return streamClassCardsPdf(res, {
+      school,
+      cls,
+      session,
+      sectionLabel,
+      rows,
+      filename: `${fileBase}.pdf`,
     });
-
-    doc.pipe(res);
-
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(18)
-      .fillColor('#0f172a')
-      .text(school?.name || 'School', { align: 'center' });
-
-    doc
-      .moveDown(0.2)
-      .font('Helvetica-Bold')
-      .fontSize(14)
-      .fillColor('#1d4ed8')
-      .text(`Class ${rows[0]?.class_name || cls.name}`, { align: 'center' });
-
-    doc
-      .moveDown(0.2)
-      .font('Helvetica')
-      .fontSize(10)
-      .fillColor('#64748b')
-      .text(`Session: ${rows[0]?.session_name || session?.name || 'Current Session'}`, { align: 'center' });
-
-    if (requestedSectionId) {
-      const sectionName = rows[0]?.section_name || `Section ${requestedSectionId}`;
-      doc.text(`Section: ${sectionName}`, { align: 'center' });
-    }
-
-    doc.moveDown(1);
-
-    const leftX = 48;
-    const cardWidth = doc.page.width - 96;
-    const leftWidth = Math.floor(cardWidth * 0.42);
-    const rightWidth = cardWidth - leftWidth - 18;
-    const rightX = leftX + leftWidth + 18;
-    const cardHeight = 172;
-    const subjectCapacity = 10;
-
-    rows.forEach((row, index) => {
-      const studentName = `${row.first_name} ${row.last_name || ''}`.trim();
-      const rollText = row.roll_number || '--';
-      const subjectList = Array.isArray(row.subjects) ? row.subjects.filter(Boolean) : [];
-      const visibleSubjects = subjectList.slice(0, subjectCapacity);
-      const remainingSubjects = Math.max(0, subjectList.length - subjectCapacity);
-
-      ensurePdfSpace(doc, cardHeight + 16);
-
-      const top = doc.y;
-
-      doc
-        .roundedRect(leftX, top, cardWidth, cardHeight, 12)
-        .lineWidth(1)
-        .strokeColor('#dbeafe')
-        .fillAndStroke('#ffffff', '#cbd5e1');
-
-      doc
-        .roundedRect(rightX, top + 10, rightWidth, cardHeight - 20, 10)
-        .lineWidth(1)
-        .strokeColor('#93c5fd')
-        .stroke();
-
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(11)
-        .fillColor('#0f172a')
-        .text(`${index + 1}. ${studentName}`, leftX + 14, top + 14, { width: leftWidth - 20 });
-
-      drawLabelValue(doc, 'Name', studentName, leftX + 14, top + 44, leftWidth - 28);
-      drawLabelValue(doc, 'Roll No', rollText, leftX + 14, top + 94, leftWidth - 28);
-
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(9)
-        .fillColor('#475569')
-        .text(row.section_name ? `Section ${row.section_name}` : 'Student', leftX + 14, top + 138, { width: leftWidth - 20 });
-
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(9)
-        .fillColor('#1d4ed8')
-        .text('Enrollment', rightX + 10, top + 14, { width: rightWidth - 20 });
-
-      doc
-        .font('Helvetica')
-        .fontSize(10)
-        .fillColor('#0f172a')
-        .text(row.admission_no || '--', rightX + 10, top + 28, { width: rightWidth - 20 });
-
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(9)
-        .fillColor('#1d4ed8')
-        .text(`Subjects (${Math.min(subjectList.length, subjectCapacity)} / ${subjectCapacity})`, rightX + 10, top + 48, { width: rightWidth - 20 });
-
-      let subjectY = top + 64;
-      if (!visibleSubjects.length) {
-        doc
-          .font('Helvetica')
-          .fontSize(9.5)
-          .fillColor('#64748b')
-          .text('No subjects assigned', rightX + 10, subjectY, { width: rightWidth - 20 });
-      } else {
-        visibleSubjects.forEach((subject, subjectIndex) => {
-          doc
-            .font('Helvetica')
-            .fontSize(9.5)
-            .fillColor('#334155')
-            .text(`${subjectIndex + 1}. ${subject}`, rightX + 10, subjectY, { width: rightWidth - 20, lineBreak: false });
-          subjectY += 10.5;
-        });
-      }
-
-      if (remainingSubjects > 0) {
-        doc
-          .font('Helvetica-Oblique')
-          .fontSize(9)
-          .fillColor('#64748b')
-          .text(`+${remainingSubjects} more subject(s)`, rightX + 10, top + 64 + (subjectCapacity * 10.5), { width: rightWidth - 20 });
-      }
-
-      if (index === rows.length - 1) {
-        // Last card: Ensure doc.y doesn't push past usable space
-        const marginBottom = doc.page.margins?.bottom || 10;
-        doc.y = Math.min(top + cardHeight + 12, doc.page.height - marginBottom - 1);
-      } else {
-        doc.y = top + cardHeight + 12;
-      }
-    });
-
-    if (!rows.length) {
-      doc
-        .moveDown(2)
-        .font('Helvetica')
-        .fontSize(12)
-        .fillColor('#64748b')
-        .text('No enrolled students found for this class in the selected session.', { align: 'center' });
-    }
-
-    const range = doc.bufferedPageRange();
-    for (let i = range.start; i < range.start + range.count; i += 1) {
-      doc.switchToPage(i);
-      doc
-        .font('Helvetica')
-        .fontSize(8)
-        .fillColor('#94a3b8')
-        .text(
-          `Generated by EduCore • Page ${i - range.start + 1} of ${range.count}`,
-          40,
-          doc.page.height - 25,
-          { align: 'center', width: doc.page.width - 80, lineBreak: false }
-        );
-    }
-
-    // With bufferPages:true and manual page switching above, calling doc.end() 
-    // flushes all buffered pages correctly. We don't need to switch to the last page.
-    doc.end();
   } catch (err) { next(err); }
 };
 
@@ -895,7 +723,7 @@ exports.simpleStudentsPdf = async (req, res, next) => {
 
     const cls = await Class.findOne({
       where: { id: classId, school_id: schoolId },
-      attributes: ['id', 'name'],
+      attributes: ['id', 'name', 'display_name', 'stream'],
     });
 
     if (!cls) return res.fail('Class not found.', [], 404);
@@ -915,7 +743,7 @@ exports.simpleStudentsPdf = async (req, res, next) => {
     }
 
     const [[school]] = await sequelize.query(
-      `SELECT name FROM schools WHERE id = :schoolId LIMIT 1`,
+      `SELECT name, address, phone FROM schools WHERE id = :schoolId LIMIT 1`,
       { replacements: { schoolId } }
     );
 
@@ -926,6 +754,7 @@ exports.simpleStudentsPdf = async (req, res, next) => {
         s.admission_no,
         s.first_name,
         s.last_name,
+        sp.father_name,
         e.roll_number
       FROM students s
       JOIN enrollments e
@@ -933,6 +762,7 @@ exports.simpleStudentsPdf = async (req, res, next) => {
        AND e.class_id = :classId
        AND e.session_id = :sessionId
        AND e.status = 'active'
+      LEFT JOIN student_profiles sp ON sp.student_id = s.id AND sp.is_current = true
       JOIN classes c ON c.id = e.class_id
       JOIN sections sec ON sec.id = e.section_id
       WHERE s.school_id = :schoolId
@@ -952,142 +782,19 @@ exports.simpleStudentsPdf = async (req, res, next) => {
       },
     });
 
-    const fileBase = safeFileName(`${cls.name}-student-list-simple`);
-    const filename = `${fileBase}.pdf`;
+    const sectionLabel = requestedSectionId
+      ? `Section: ${rows[0]?.section_name || requestedSectionId}`
+      : 'All Sections';
+    const fileBase = safeFileName(`${formatClassTitle(cls)}-student-list`);
 
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
-    const doc = new PDFDocument({
-      size: 'A4',
-      margins: { top: 50, left: 50, right: 50, bottom: 10 },
-      bufferPages: true,
+    return streamClassRosterPdf(res, {
+      school,
+      cls,
+      session,
+      sectionLabel,
+      rows,
+      filename: `${fileBase}.pdf`,
     });
-
-    doc.pipe(res);
-
-    const BRAND = '#4F46E5';
-    const DARK = '#111827';
-    const MUTED = '#6B7280';
-    const BORDER = '#E5E7EB';
-    const LIGHT = '#F9FAFB';
-
-    // Header
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(15)
-      .fillColor(BRAND)
-      .text((school?.name || 'School').toUpperCase(), { align: 'center' });
-
-    doc
-      .fontSize(10)
-      .font('Helvetica-Bold')
-      .fillColor(DARK)
-      .text('STUDENT CLASS LIST', { align: 'center', characterSpacing: 1 });
-
-    doc.moveDown(0.4);
-    
-    const subHeaderText = `Class: ${cls.name} | Session: ${session.name}${requestedSectionId && rows[0] ? ` | Section: ${rows[0].section_name}` : ''}`;
-    doc
-      .font('Helvetica')
-      .fontSize(8.5)
-      .fillColor(MUTED)
-      .text(subHeaderText, { align: 'center' });
-
-    doc.moveDown(1.2);
-
-    // Table Header
-    const tableTop = doc.y;
-    const colAdmission = 50;
-    const colRoll = 160;
-    const colName = 240;
-    const colSection = 480;
-
-    // Draw header box
-    doc.rect(50, tableTop - 4, 495, 20).fillAndStroke('#eff6ff', BORDER);
-
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(8.5)
-      .fillColor(BRAND);
-
-    doc.text('Admission No.', colAdmission + 5, tableTop);
-    doc.text('Roll No.', colRoll, tableTop);
-    doc.text('Student Name', colName, tableTop);
-    doc.text('Section', colSection, tableTop);
-
-    let currentY = tableTop + 16;
-
-    rows.forEach((row, index) => {
-      // Page break check (A4 is 792 high, margin 10, so max Y is 782. 750 is safe)
-      if (currentY > 750) {
-        doc.addPage();
-        currentY = 50;
-        
-        // Draw header box on next page
-        doc.rect(50, currentY - 4, 495, 20).fillAndStroke('#eff6ff', BORDER);
-        doc
-          .font('Helvetica-Bold')
-          .fontSize(8.5)
-          .fillColor(BRAND);
-        doc.text('Admission No.', colAdmission + 5, currentY);
-        doc.text('Roll No.', colRoll, currentY);
-        doc.text('Student Name', colName, currentY);
-        doc.text('Section', colSection, currentY);
-        currentY += 16;
-      }
-
-      // Draw alternating row backgrounds
-      if (index % 2 === 0) {
-        doc.rect(50, currentY, 495, 18).fill(LIGHT);
-      } else {
-        doc.rect(50, currentY, 495, 18).fill('#ffffff');
-      }
-
-      doc
-        .font('Helvetica')
-        .fontSize(8.5)
-        .fillColor(DARK);
-
-      const fullName = `${row.first_name} ${row.last_name || ''}`.trim();
-      
-      doc.text(row.admission_no || '--', colAdmission + 5, currentY + 5);
-      doc.text(row.roll_number || '--', colRoll, currentY + 5);
-      doc.text(`${index + 1}. ${fullName}`, colName, currentY + 5);
-      doc.text(row.section_name || '--', colSection, currentY + 5);
-
-      // Draw thin bottom border
-      doc
-        .moveTo(50, currentY + 18)
-        .lineTo(545, currentY + 18)
-        .lineWidth(0.5)
-        .strokeColor(BORDER)
-        .stroke();
-
-      currentY += 18;
-    });
-
-    if (!rows.length) {
-      doc.moveDown(2).fillColor(MUTED).font('Helvetica-Oblique').text('No active enrollments found.', { align: 'center' });
-    }
-
-    // Footer
-    const range = doc.bufferedPageRange();
-    for (let i = range.start; i < range.start + range.count; i++) {
-      doc.switchToPage(i);
-      doc
-        .font('Helvetica')
-        .fontSize(7.5)
-        .fillColor(MUTED)
-        .text(
-          `Generated on ${new Date().toLocaleDateString('en-IN')} • Page ${i + 1} of ${range.count}`,
-          50,
-          doc.page.height - 25,
-          { align: 'center', width: doc.page.width - 100, lineBreak: false }
-        );
-    }
-
-    doc.end();
   } catch (err) { next(err); }
 };
 

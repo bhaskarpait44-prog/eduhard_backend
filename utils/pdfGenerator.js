@@ -516,31 +516,21 @@ function drawGreenfieldContactBar(doc, school) {
   
   // Full width bar at the bottom
   doc.rect(0, 812, 595, 30).fill(navy);
-  
-  // Draw contact details
+
+  // Draw only the contact fields the school actually has, constrained so nothing overflows off A4 width (595pt)
   doc.fillColor('#ffffff').fontSize(6.5).font('Helvetica-Bold');
-  
-  const address = school.address || '123, Greenfield Avenue, Knowledge Park, City - 400001';
-  const phone = school.phone || '+91 98765 43210';
-  const website = school.website || 'www.greenfieldschool.edu.in';
-  const email = school.email || 'info@greenfieldschool.edu.in';
 
-  // Draw circular icon background representations
-  // 1. Address
-  doc.circle(30, 827, 3.5).fill('#1e3a8a');
-  doc.fillColor('#ffffff').text(address, 38, 824);
-  
-  // 2. Phone
-  doc.circle(260, 827, 3.5).fill('#1e3a8a');
-  doc.fillColor('#ffffff').text(phone, 268, 824);
+  const contactItems = [
+    school.address ? { text: school.address, x: 24, w: 225 } : null,
+    school.phone   ? { text: school.phone,   x: 262, w: 115 } : null,
+    school.website ? { text: school.website, x: 385, w: 95 } : null,
+    school.email   ? { text: school.email,   x: school.website ? 488 : 395, w: school.website ? 95 : 185 } : null,
+  ].filter(Boolean);
 
-  // 3. Website
-  doc.circle(360, 827, 3.5).fill('#1e3a8a');
-  doc.fillColor('#ffffff').text(website, 368, 824);
-
-  // 4. Email
-  doc.circle(480, 827, 3.5).fill('#1e3a8a');
-  doc.fillColor('#ffffff').text(email, 488, 824);
+  contactItems.forEach((item) => {
+    doc.circle(item.x, 827, 3.2).fill('#1e3a8a');
+    doc.fillColor('#ffffff').text(item.text, item.x + 8, 824, { width: item.w, height: 10, ellipsis: true, lineBreak: false });
+  });
 
   // Restore margins
   doc.page.margins = oldMargins;
@@ -683,7 +673,7 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
   let tableY = startY;
   
   const drawTableHeaderBar = (y) => {
-    doc.rect(tableX, y, 535, 18, 3).fill('#0a1c3f');
+    doc.rect(tableX, y, 535, 18).fill('#0a1c3f');
     doc.fillColor('#ffffff').fontSize(7.5).font('Helvetica-Bold');
     
     doc.text('MONTH', tableX + 8, y + 5.5);
@@ -695,6 +685,15 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
   };
 
   tableY = drawTableHeaderBar(tableY);
+
+  if (!events || events.length === 0) {
+    doc.fillColor('#555555').fontSize(9).font('Helvetica-Oblique').text(
+      'No events or holidays scheduled for the selected filters.',
+      tableX,
+      tableY + 14
+    );
+    return tableY + 34;
+  }
 
   const monthColors = {
     'april': '#4caf50',
@@ -711,12 +710,12 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
     'march': '#4caf50'
   };
 
-  const sortedEvents = [...events].sort((a, b) => new Date(a.start_date) - new Date(b.start_date));
+  const sortedEvents = [...events].sort((a, b) => String(a.start_date).localeCompare(String(b.start_date)));
   let isAltRow = false;
 
   sortedEvents.forEach((ev) => {
     const rowHeight = 28;
-    if (tableY + rowHeight > 730) {
+    if (tableY + rowHeight > 715) {
       doc.addPage();
       if (drawHeader) {
         drawGreenfieldHeader(doc, school, session, subTitleText);
@@ -732,9 +731,12 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
     }
     isAltRow = !isAltRow;
 
-    // 1. Month badge Column
-    const startDate = new Date(ev.start_date);
-    const monthName = startDate.toLocaleString('en-US', { month: 'long' });
+    // 1. Month badge Column (UTC-safe so dates never shift back a month in negative TZ)
+    const startStr = String(ev.start_date || '').slice(0, 10);
+    const startDate = new Date(`${startStr}T00:00:00Z`);
+    const monthName = isNaN(startDate.getTime())
+      ? 'Month'
+      : startDate.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
     const monthKey = monthName.toLowerCase();
     const mColor = monthColors[monthKey] || '#607d8b';
 
@@ -742,12 +744,13 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
     drawMonthIcon(doc, monthName, tableX + 8, cellY + 9);
     doc.fillColor('#ffffff').fontSize(7.5).font('Helvetica-Bold').text(monthName.toUpperCase(), tableX + 18, cellY + 10.5, { align: 'center', width: 54 });
 
-    // 2. Date column
-    const dateText = ev.start_date === ev.end_date 
-      ? formatLocalDateString(ev.start_date)
-      : `${formatLocalDateString(ev.start_date)} – ${formatLocalDateString(ev.end_date)}`;
-    
-    doc.fillColor('#0a1c3f').fontSize(8).font('Helvetica-Bold').text(dateText, tableX + 85, cellY + 10.5);
+    // 2. Date column (bounded width so date ranges never bleed into EVENT column)
+    const endStr = String(ev.end_date || startStr).slice(0, 10);
+    const dateText = startStr === endStr
+      ? formatLocalDateString(startStr)
+      : `${formatLocalDateString(startStr)} – ${formatLocalDateString(endStr)}`;
+
+    doc.fillColor('#0a1c3f').fontSize(7.5).font('Helvetica-Bold').text(dateText, tableX + 85, cellY + 10.5, { width: 105, lineBreak: false });
 
     // 3. Event Column
     doc.fillColor('#000000').fontSize(8.5).font('Helvetica-Bold').text(ev.title, tableX + 195, cellY + 10.5, { width: 135, height: 18, ellipsis: true });
@@ -776,161 +779,7 @@ function drawGreenfieldEventsTable(doc, events, tableX, startY, school, session,
   return tableY;
 }
 
-/**
- * Generates an Academic Calendar PDF using PDFKit.
- */
-async function generateAcademicCalendarPdf(data) {
-  const { school = {}, session = {}, events = [], viewType = 'calendar', selectedMonth, selectedYear } = data;
-
-  return new Promise((resolve, reject) => {
-    try {
-      const doc = new PDFDocument({ margin: 30, size: 'A4', bufferPages: true });
-      const chunks = [];
-
-      doc.on('data', chunk => chunks.push(chunk));
-      doc.on('end', () => resolve(Buffer.concat(chunks)));
-      doc.on('error', err => reject(err));
-
-      // Create UTC-safe events map for highlighting calendar days
-      const eventsMap = {};
-      events.forEach(event => {
-        try {
-          const partsStart = event.start_date.split('-');
-          const partsEnd = (event.end_date || event.start_date).split('-');
-          if (partsStart.length === 3 && partsEnd.length === 3) {
-            const sy = parseInt(partsStart[0], 10);
-            const sm = parseInt(partsStart[1], 10) - 1;
-            const sd = parseInt(partsStart[2], 10);
-            
-            const ey = parseInt(partsEnd[0], 10);
-            const em = parseInt(partsEnd[1], 10) - 1;
-            const ed = parseInt(partsEnd[2], 10);
-
-            const start = new Date(Date.UTC(sy, sm, sd));
-            const end = new Date(Date.UTC(ey, em, ed));
-            const curr = new Date(start);
-            
-            while (curr <= end) {
-              const dateKey = curr.toISOString().split('T')[0];
-              if (!eventsMap[dateKey]) eventsMap[dateKey] = [];
-              eventsMap[dateKey].push(event);
-              curr.setUTCDate(curr.getUTCDate() + 1);
-            }
-          }
-        } catch (e) {
-          console.error('[CalendarPdf] Event date parsing error:', e.message);
-        }
-      });
-
-      if (viewType === 'calendar') {
-        // --- CALENDAR GRID VIEW ---
-        drawGreenfieldHeader(doc, school, session, 'CALENDAR VIEW');
-
-        if (selectedMonth && selectedYear) {
-          // Render single large month calendar view
-          const year = parseInt(selectedYear, 10);
-          const month = parseInt(selectedMonth, 10) - 1; // 0-indexed
-          drawGreenfieldLargeMonth(doc, year, month, 95, eventsMap);
-          drawGreenfieldFooter(doc, 460);
-
-          // --- EVENT SCHEDULE APPENDIX (Holidays Only) ---
-          const holidaysOnly = events.filter(e => e.event_type === 'holiday');
-          doc.addPage();
-          drawGreenfieldHeader(doc, school, session, 'HOLIDAYS LIST');
-          
-          // Print Appendix title
-          doc.fillColor('#0a1c3f').fontSize(10).font('Helvetica-Bold').text('HOLIDAYS LIST', 30, 95);
-          doc.moveTo(30, 109).lineTo(565, 109).strokeColor('#d97706').lineWidth(1).stroke();
-          
-          if (holidaysOnly.length > 0) {
-            drawGreenfieldEventsTable(doc, holidaysOnly, 30, 120, school, session, true, 'HOLIDAYS LIST');
-          } else {
-            doc.fillColor('#555555').fontSize(9).font('Helvetica-Oblique').text('No holidays scheduled for this period.', 30, 130);
-          }
-          drawGreenfieldFooter(doc, 735);
-        } else {
-          // Render full 12-month grid view starting from session start_date month
-          const startParts = (session.start_date || '2025-04-01').split('-');
-          const startYear = parseInt(startParts[0], 10) || 2025;
-          const startMonth = (parseInt(startParts[1], 10) || 4) - 1;
-
-          const gridStartX = 30;
-          const gridStartY = 95;
-          const colWidth = 165;
-          const colSpacing = 20;
-          const rowHeight = 85;
-          const rowSpacing = 12;
-
-          const monthColors = [
-            '#4caf50', '#ffc107', '#009688', '#00bcd4',
-            '#3f51b5', '#9c27b0', '#ff5722', '#e91e63',
-            '#607d8b', '#2196f3', '#673ab7', '#4caf50'
-          ];
-
-          for (let i = 0; i < 12; i++) {
-            const m = (startMonth + i) % 12;
-            const y = startYear + Math.floor((startMonth + i) / 12);
-            
-            const colIndex = i % 3;
-            const rowIndex = Math.floor(i / 3);
-            const x = gridStartX + colIndex * (colWidth + colSpacing);
-            const yPos = gridStartY + rowIndex * (rowHeight + rowSpacing);
-            const monthColor = monthColors[i % monthColors.length];
-
-            drawGreenfieldMonthGrid(doc, y, m, x, yPos, colWidth, rowHeight, eventsMap, monthColor);
-          }
-
-          // Draw bottom legend & widgets
-          drawGreenfieldFooter(doc, 490);
-
-          // --- EVENT SCHEDULE APPENDIX (Holidays Only) ---
-          const holidaysOnly = events.filter(e => e.event_type === 'holiday');
-          doc.addPage();
-          drawGreenfieldHeader(doc, school, session, 'HOLIDAYS LIST');
-          
-          // Print Appendix title
-          doc.fillColor('#0a1c3f').fontSize(10).font('Helvetica-Bold').text('HOLIDAYS LIST', 30, 95);
-          doc.moveTo(30, 109).lineTo(565, 109).strokeColor('#d97706').lineWidth(1).stroke();
-          
-          if (holidaysOnly.length > 0) {
-            drawGreenfieldEventsTable(doc, holidaysOnly, 30, 120, school, session, true, 'HOLIDAYS LIST');
-          } else {
-            doc.fillColor('#555555').fontSize(9).font('Helvetica-Oblique').text('No holidays scheduled for this period.', 30, 130);
-          }
-          drawGreenfieldFooter(doc, 735);
-        }
-      } else {
-        // --- LIST VIEW TABLE ---
-        drawGreenfieldHeader(doc, school, session, 'LIST VIEW');
-        drawGreenfieldEventsTable(doc, events, 30, 95, school, session, true, 'LIST VIEW');
-        drawGreenfieldFooter(doc, 735);
-      }
-
-      // Draw page numbers and bottom contact bar on all pages
-      const pageCount = doc.bufferedPageRange().count;
-      for (let i = 0; i < pageCount; i++) {
-        doc.switchToPage(i);
-        
-        // Temporarily disable margins for safety to prevent auto page breaks
-        const oldMargins = doc.page.margins;
-        doc.page.margins = { top: 0, bottom: 0, left: 0, right: 0 };
-        
-        drawGreenfieldContactBar(doc, school);
-        
-        doc.fillColor('#999999').fontSize(7).font('Helvetica').text(
-          `Page ${i + 1} of ${pageCount}`,
-          30, 804, { align: 'right', width: 535 }
-        );
-        
-        doc.page.margins = oldMargins;
-      }
-
-      doc.end();
-    } catch (err) {
-      reject(err);
-    }
-  });
-}
+const { generateAcademicCalendarPdf } = require('./academicCalendarPdf');
 
 /**
  * Generates an Admission Form PDF summary.
@@ -979,26 +828,33 @@ async function generateAdmissionForm(data) {
 
       // --- Header ---
       const schoolName = (school.name || 'SCHOOL MANAGEMENT SYSTEM').toUpperCase();
-      doc.fillColor(BRAND).fontSize(16).font('Helvetica-Bold').text(schoolName, { align: 'center' });
-      doc.fillColor(DARK).fontSize(8.5).font('Helvetica').text(school.address || '', { align: 'center' });
-      doc.fillColor(MUTED).text(`${school.phone ? 'Tel: ' + school.phone : ''}${school.email ? ' | Email: ' + school.email : ''}`, { align: 'center' });
-      
-      doc.moveDown(0.8);
-      doc.fillColor(BRAND).fontSize(12).font('Helvetica-Bold').text('ADMISSION FORM REPORT', { align: 'center', characterSpacing: 1.5 });
-      doc.fillColor(MUTED).fontSize(9).font('Helvetica').text(`Academic Session: ${session.name || 'N/A'}`, { align: 'center' });
-      doc.moveDown(0.8);
-      drawLine(doc.y, BRAND);
-      doc.moveDown(0.8);
+      doc.fillColor(BRAND).fontSize(15).font('Helvetica-Bold').text(schoolName, 40, 32, { width: 515, align: 'center' });
+      if (school.address) {
+        doc.fillColor(DARK).fontSize(8.5).font('Helvetica').text(school.address, 40, doc.y + 2, { width: 515, align: 'center' });
+      }
+      const contactLine = `${school.phone ? 'Tel: ' + school.phone : ''}${school.phone && school.email ? ' | ' : ''}${school.email ? 'Email: ' + school.email : ''}`;
+      if (contactLine) {
+        doc.fillColor(MUTED).fontSize(8.5).font('Helvetica').text(contactLine, 40, doc.y + 1, { width: 515, align: 'center' });
+      }
 
-      // --- Photo Box ---
-      const photoX = 475;
-      const photoY = 110;
-      const photoW = 80;
-      const photoH = 95;
-      
+      doc.moveDown(0.5);
+      doc.fillColor(BRAND).fontSize(11.5).font('Helvetica-Bold').text('ADMISSION FORM REPORT', 40, doc.y, { width: 515, align: 'center', characterSpacing: 1.2 });
+      doc.fillColor(MUTED).fontSize(8.5).font('Helvetica').text(`Academic Session: ${session.name || 'N/A'}`, 40, doc.y + 2, { width: 515, align: 'center' });
+      const headerLineY = doc.y + 6;
+      drawLine(headerLineY, BRAND);
+
+      // --- Section: Student Information ---
+      drawSectionHeader('1. Student Information', headerLineY + 10);
+
+      const contentTop = doc.y;
+      const photoX = 477;
+      const photoY = contentTop;
+      const photoW = 78;
+      const photoH = 94;
+
       const { photoBuffer } = data;
 
-      // Draw photo container background and border
+      // Draw photo container background and border below section header line
       doc.rect(photoX, photoY, photoW, photoH).fillAndStroke(LIGHT, BORDER);
 
       if (photoBuffer) {
@@ -1032,11 +888,8 @@ async function generateAdmissionForm(data) {
         doc.fontSize(8).fillColor(MUTED).text('PASSPORT\nPHOTO', photoX, photoY + 35, { width: photoW, align: 'center' });
       }
 
-      // --- Section: Student Information ---
-      drawSectionHeader('1. Student Information', doc.y);
-      
-      const col1 = 45, col2 = 260;
-      let y = doc.y;
+      const col1 = 42, col2 = 256;
+      let y = contentTop;
 
       const infoFields = [
         { label: 'Full Name', value: `${student.first_name || ''} ${student.last_name || ''}`.toUpperCase().trim() },
@@ -1059,18 +912,20 @@ async function generateAdmissionForm(data) {
         { label: 'Prev. Year Attendance', value: profile.prev_attendance_days ? `${profile.prev_attendance_days} days` : 'N/A' },
       ];
 
-      doc.fontSize(8.5).fillColor(DARK);
+      doc.fontSize(8.2).fillColor(DARK);
       infoFields.forEach((f, i) => {
-        const x = i % 2 === 0 ? col1 : col2;
-        const labelWidth = 105;
-        doc.fillColor(MUTED).font('Helvetica-Bold').text(`${f.label}:`, x, y, { width: labelWidth });
-        doc.fillColor(DARK).font('Helvetica').text(String(f.value || 'N/A'), x + labelWidth, y, { width: 140 });
-        if (i % 2 !== 0 || i === infoFields.length - 1) y += 16;
+        const isLeft = i % 2 === 0;
+        const x = isLeft ? col1 : col2;
+        const labelWidth = isLeft ? 98 : 92;
+        const valueWidth = isLeft ? 106 : 114;
+        doc.fillColor(MUTED).font('Helvetica-Bold').text(`${f.label}:`, x, y, { width: labelWidth, lineBreak: false });
+        doc.fillColor(DARK).font('Helvetica').text(String(f.value || 'N/A'), x + labelWidth, y, { width: valueWidth, ellipsis: true, lineBreak: false });
+        if (!isLeft || i === infoFields.length - 1) y += 15;
       });
 
-      doc.y = y + 5;
+      doc.y = Math.max(y + 4, photoY + photoH + 6);
       drawLine(doc.y);
-      doc.moveDown(0.6);
+      doc.moveDown(0.5);
 
       // --- Section: Contact & Address ---
       drawSectionHeader('2. Contact & Address Details', doc.y);
@@ -1078,15 +933,15 @@ async function generateAdmissionForm(data) {
       const addrY = doc.y;
       
       // Residential Address
-      doc.rect(col1 - 5, addrY, 240, 80).fillAndStroke(LIGHT, BORDER);
-      doc.fillColor(BRAND).font('Helvetica-Bold').fontSize(8).text('CURRENT ADDRESS', col1, addrY + 8);
-      doc.fillColor(DARK).font('Helvetica').fontSize(8.5).text(profile.address || 'N/A', col1, addrY + 22, { width: 220, height: 28 });
-      doc.fillColor(MUTED).fontSize(7.5).text(`P.S: ${profile.police_station || 'N/A'}  ·  P.O: ${profile.post_office || 'N/A'}`, col1, addrY + 54);
-      doc.text(`${profile.district || 'N/A'}, ${profile.state || 'N/A'} - ${profile.pincode || 'N/A'}`, col1, addrY + 66);
+      doc.rect(40, addrY, 248, 78).fillAndStroke(LIGHT, BORDER);
+      doc.fillColor(BRAND).font('Helvetica-Bold').fontSize(8).text('CURRENT ADDRESS', 48, addrY + 8);
+      doc.fillColor(DARK).font('Helvetica').fontSize(8.5).text(profile.address || 'N/A', 48, addrY + 22, { width: 232, height: 28 });
+      doc.fillColor(MUTED).fontSize(7.5).text(`P.S: ${profile.police_station || 'N/A'}  ·  P.O: ${profile.post_office || 'N/A'}`, 48, addrY + 52);
+      doc.text(`${profile.district || 'N/A'}, ${profile.state || 'N/A'} - ${profile.pincode || 'N/A'}`, 48, addrY + 64);
 
       // Permanent Address
-      doc.rect(col2 - 5, addrY, 240, 80).fillAndStroke(LIGHT, BORDER);
-      doc.fillColor(BRAND).font('Helvetica-Bold').fontSize(8).text('PERMANENT ADDRESS', col2, addrY + 8);
+      doc.rect(307, addrY, 248, 78).fillAndStroke(LIGHT, BORDER);
+      doc.fillColor(BRAND).font('Helvetica-Bold').fontSize(8).text('PERMANENT ADDRESS', 315, addrY + 8);
       
       const pAddr = profile.is_permanent_same ? profile.address : profile.perm_address;
       const pPS = profile.is_permanent_same ? profile.police_station : profile.perm_police_station;
@@ -1096,30 +951,30 @@ async function generateAdmissionForm(data) {
       const pPin = profile.is_permanent_same ? profile.pincode : profile.perm_pincode;
 
       if (profile.is_permanent_same) {
-        doc.fillColor(MUTED).font('Helvetica-Oblique').fontSize(8.5).text('Same as Current Address', col2, addrY + 34, { width: 220 });
+        doc.fillColor(MUTED).font('Helvetica-Oblique').fontSize(8.5).text('Same as Current Address', 315, addrY + 34, { width: 232 });
       } else {
-        doc.fillColor(DARK).font('Helvetica').fontSize(8.5).text(pAddr || 'N/A', col2, addrY + 22, { width: 220, height: 28 });
-        doc.fillColor(MUTED).fontSize(7.5).text(`P.S: ${pPS || 'N/A'}  ·  P.O: ${pPO || 'N/A'}`, col2, addrY + 54);
-        doc.text(`${pDist || 'N/A'}, ${pState || 'N/A'} - ${pPin || 'N/A'}`, col2, addrY + 66);
+        doc.fillColor(DARK).font('Helvetica').fontSize(8.5).text(pAddr || 'N/A', 315, addrY + 22, { width: 232, height: 28 });
+        doc.fillColor(MUTED).fontSize(7.5).text(`P.S: ${pPS || 'N/A'}  ·  P.O: ${pPO || 'N/A'}`, 315, addrY + 52);
+        doc.text(`${pDist || 'N/A'}, ${pState || 'N/A'} - ${pPin || 'N/A'}`, 315, addrY + 64);
       }
 
-      // Contact Info below Addresses
-      doc.y = addrY + 90;
-      doc.fillColor(MUTED).font('Helvetica-Bold').fontSize(8.5).text('Student Phone:', col1, doc.y);
-      doc.fillColor(DARK).font('Helvetica').text(profile.phone || 'N/A', col1 + 80, doc.y);
-      doc.fillColor(MUTED).font('Helvetica-Bold').text('Student Email:', col2, doc.y);
-      doc.fillColor(DARK).font('Helvetica').text(profile.email || 'N/A', col2 + 80, doc.y);
+      // Contact Info below Addresses (single aligned row)
+      const contactY = addrY + 88;
+      doc.fillColor(MUTED).font('Helvetica-Bold').fontSize(8.5).text('Student Phone:', 42, contactY, { width: 72, lineBreak: false });
+      doc.fillColor(DARK).font('Helvetica').text(profile.phone || 'N/A', 114, contactY, { width: 132, lineBreak: false });
+      doc.fillColor(MUTED).font('Helvetica-Bold').text('Student Email:', 256, contactY, { width: 68, lineBreak: false });
+      doc.fillColor(DARK).font('Helvetica').text(profile.email || 'N/A', 324, contactY, { width: 231, ellipsis: true, lineBreak: false });
 
-      doc.y = doc.y + 12;
+      doc.y = contactY + 18;
       drawLine(doc.y);
-      doc.moveDown(0.6);
+      doc.moveDown(0.5);
 
       // --- Section: Parents Info ---
       drawSectionHeader("3. Parents' / Guardian's Profile", doc.y);
       
       const parentTableTop = doc.y;
       const tableHeaderColor = '#eff6ff'; // Light Indigo Tint
-      const cellWidth = 128;
+      const cellWidth = 128.75;
       
       // Header BG
       doc.rect(40, parentTableTop, cellWidth * 4, 18).fillAndStroke(tableHeaderColor, BORDER);
@@ -1180,7 +1035,7 @@ async function generateAdmissionForm(data) {
 
       // --- Section: Declaration ---
       doc.moveDown(0.5);
-      drawSectionHeader('4. Declaration', doc.y);
+      drawSectionHeader(`${academicRecords && academicRecords.length > 0 ? '5' : '4'}. Declaration`, doc.y);
       doc.fontSize(8).font('Helvetica').fillColor(MUTED).text(
         "I hereby declare that the information furnished above is true and correct to the best of my knowledge and belief. I understand that the admission of my ward is subject to the rules and regulations of the school.",
         { align: 'justify', lineGap: 1 }
@@ -1200,11 +1055,14 @@ async function generateAdmissionForm(data) {
       doc.moveTo(410, sigY).lineTo(530, sigY).stroke();
       doc.text('Principal Signature', 410, sigY + 4, { width: 120, align: 'center' });
 
-      // --- Footer ---
-      doc.fontSize(7).fillColor(MUTED).text(
+      // --- Footer (disable bottom margin temporarily so footer never creates a blank page 2) ---
+      const prevBottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc.fontSize(7).font('Helvetica').fillColor(MUTED).text(
         `Generated on ${new Date().toLocaleString('en-IN')} | Educational Management System`,
-        20, 810, { align: 'center', width: 555 }
+        20, 808, { align: 'center', width: 555, lineBreak: false }
       );
+      doc.page.margins.bottom = prevBottom;
 
       doc.end();
     } catch (err) { reject(err); }

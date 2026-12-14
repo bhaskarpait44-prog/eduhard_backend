@@ -34,9 +34,16 @@ exports.downloadPdf = async (req, res, next) => {
       return res.fail('session_id is required');
     }
 
-    // FIX: validate month/year are real numbers if provided
-    if ((month && isNaN(parseInt(month, 10))) || (year && isNaN(parseInt(year, 10)))) {
-      return res.fail('month and year must be valid numbers');
+    // Validate month/year are real numbers & within 1..12 if provided
+    if ((month && !year) || (!month && year)) {
+      return res.fail('Both month and year must be provided together');
+    }
+    if (month && year) {
+      const m = parseInt(month, 10);
+      const y = parseInt(year, 10);
+      if (isNaN(m) || isNaN(y) || m < 1 || m > 12 || y < 1900 || y > 2100) {
+        return res.fail('month (1-12) and year must be valid numbers');
+      }
     }
 
     // 1. Fetch School Details
@@ -58,6 +65,12 @@ exports.downloadPdf = async (req, res, next) => {
       return res.fail('Session not found or access denied', [], 404);
     }
 
+    // 2b. Fetch Session Working Days
+    const [[workingDays]] = await sequelize.query(
+      `SELECT monday, tuesday, wednesday, thursday, friday, saturday, sunday FROM session_working_days WHERE session_id = :sessionId`,
+      { replacements: { sessionId: session_id } }
+    );
+
     // 3. Fetch Events
     const columns = `
       ae.id, ae.school_id, ae.session_id, ae.title, ae.description, ae.event_type, 
@@ -67,7 +80,7 @@ exports.downloadPdf = async (req, res, next) => {
     `;
 
     let query = `
-      SELECT ${columns}, c.name as target_class_name
+      SELECT ${columns}, c.name as target_class_name, CAST(NULL AS VARCHAR) as holiday_type
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.school_id = :schoolId AND ae.session_id = :sessionId AND ae.is_published = true
@@ -78,7 +91,7 @@ exports.downloadPdf = async (req, res, next) => {
       const m = parseInt(month, 10);
       const y = parseInt(year, 10);
       const firstDay = `${y}-${String(m).padStart(2, '0')}-01`;
-      const lastDayNum = new Date(y, m, 0).getDate();
+      const lastDayNum = new Date(Date.UTC(y, m, 0)).getUTCDate();
       const lastDay = `${y}-${String(m).padStart(2, '0')}-${String(lastDayNum).padStart(2, '0')}`;
       query += ` AND ae.start_date <= :lastDay AND ae.end_date >= :firstDay`;
       replacements.firstDay = firstDay;
@@ -105,7 +118,7 @@ exports.downloadPdf = async (req, res, next) => {
           holiday_date as start_date, holiday_date as end_date, CAST(NULL AS TIME) as start_time, CAST(NULL AS TIME) as end_time,
           true as is_all_day, 'everyone' as audience, CAST(NULL AS INTEGER) as target_class_id, '#16a34a' as color,
           true as is_published, false as notify_on_publish, added_by as created_by, CAST(NULL AS INTEGER) as updated_by,
-          created_at, created_at as updated_at, CAST(NULL AS VARCHAR) as target_class_name
+          created_at, created_at as updated_at, CAST(NULL AS VARCHAR) as target_class_name, CAST(type AS VARCHAR) as holiday_type
         FROM session_holidays
         WHERE session_id = :sessionId
       `;
@@ -122,7 +135,16 @@ exports.downloadPdf = async (req, res, next) => {
     const [events] = await sequelize.query(query, { replacements });
 
     // 4. Generate PDF
-    const pdfBuffer = await generateAcademicCalendarPdf({ school, session, events, viewType: view_type, selectedMonth: month, selectedYear: year });
+    const pdfBuffer = await generateAcademicCalendarPdf({
+      school,
+      session,
+      events,
+      workingDays,
+      viewType: view_type,
+      selectedMonth: month,
+      selectedYear: year,
+      filters: { event_type, audience },
+    });
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename=Academic_Calendar_${session.name.replace(/\s+/g, '_')}.pdf`);
@@ -145,9 +167,16 @@ exports.list = async (req, res, next) => {
       return res.fail('session_id is required');
     }
 
-    // FIX: validate month/year
-    if ((month && isNaN(parseInt(month, 10))) || (year && isNaN(parseInt(year, 10)))) {
-      return res.fail('month and year must be valid numbers');
+    // Validate month/year
+    if ((month && !year) || (!month && year)) {
+      return res.fail('Both month and year must be provided together');
+    }
+    if (month && year) {
+      const m = parseInt(month, 10);
+      const y = parseInt(year, 10);
+      if (isNaN(m) || isNaN(y) || m < 1 || m > 12 || y < 1900 || y > 2100) {
+        return res.fail('month (1-12) and year must be valid numbers');
+      }
     }
 
     // Validate Session
@@ -172,7 +201,7 @@ exports.list = async (req, res, next) => {
     }
 
     let query = `
-      SELECT ${columns}, c.name as target_class_name, false as is_readonly
+      SELECT ${columns}, c.name as target_class_name, false as is_readonly, CAST(NULL AS VARCHAR) as holiday_type
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.school_id = :schoolId AND ae.session_id = :sessionId
@@ -184,7 +213,7 @@ exports.list = async (req, res, next) => {
       const m = parseInt(month, 10);
       const y = parseInt(year, 10);
       const firstDay = `${y}-${String(m).padStart(2, '0')}-01`;
-      const lastDayNum = new Date(y, m, 0).getDate();
+      const lastDayNum = new Date(Date.UTC(y, m, 0)).getUTCDate();
       const lastDay = `${y}-${String(m).padStart(2, '0')}-${String(lastDayNum).padStart(2, '0')}`;
       query += ` AND ae.start_date <= :lastDay AND ae.end_date >= :firstDay`;
       replacements.firstDay = firstDay;
@@ -212,7 +241,7 @@ exports.list = async (req, res, next) => {
           holiday_date as start_date, holiday_date as end_date, CAST(NULL AS TIME) as start_time, CAST(NULL AS TIME) as end_time,
           true as is_all_day, 'everyone' as audience, CAST(NULL AS INTEGER) as target_class_id, '#16a34a' as color,
           true as is_published, false as notify_on_publish, added_by as created_by, CAST(NULL AS INTEGER) as updated_by,
-          created_at, created_at as updated_at, CAST(NULL AS VARCHAR) as target_class_name, true as is_readonly
+          created_at, created_at as updated_at, CAST(NULL AS VARCHAR) as target_class_name, true as is_readonly, CAST(type AS VARCHAR) as holiday_type
         FROM session_holidays
         WHERE session_id = :sessionId
       `;
@@ -247,29 +276,47 @@ exports.create = async (req, res, next) => {
     const schoolId = req.user.school_id;
     const userId = req.user.id;
 
-    if (!session_id || !title || !event_type || !start_date || !end_date) {
+    if (!session_id || !String(title || '').trim() || !event_type || !start_date || !end_date) {
       return res.fail('Missing required fields');
+    }
+
+    const isAllDay = is_all_day !== undefined ? Boolean(is_all_day) : true;
+    const cleanStartTime = isAllDay ? null : (start_time || null);
+    const cleanEndTime = isAllDay ? null : (end_time || null);
+    if (!isAllDay && !cleanStartTime) {
+      return res.fail('Start time is required for timed events');
+    }
+    if (!isAllDay && cleanStartTime && cleanEndTime && start_date === end_date && cleanEndTime < cleanStartTime) {
+      return res.fail('End time cannot be before start time on the same day');
     }
 
     // Validate Session
     const [[session]] = await sequelize.query(
-      `SELECT id FROM sessions WHERE id = :sessionId AND school_id = :schoolId`,
+      `SELECT id, start_date, end_date FROM sessions WHERE id = :sessionId AND school_id = :schoolId`,
       { replacements: { sessionId: session_id, schoolId } }
     );
     if (!session) return res.fail('Invalid session ID or access denied');
 
+    const startStr = String(start_date).slice(0, 10);
+    const endStr = String(end_date).slice(0, 10);
+    const sessStart = String(session.start_date).slice(0, 10);
+    const sessEnd = String(session.end_date).slice(0, 10);
+
+    if (endStr < startStr) {
+      return res.fail('End date cannot be before start date');
+    }
+    if (startStr < sessStart || endStr > sessEnd) {
+      return res.fail(`Event dates must fall within the session window (${sessStart} to ${sessEnd})`);
+    }
+
     // Validate Class if provided (only if audience is students)
-    const finalTargetClassId = (audience === 'students') ? (target_class_id || null) : null;
+    const finalTargetClassId = (audience === 'students' && target_class_id) ? Number(target_class_id) : null;
     if (finalTargetClassId) {
       const [[cls]] = await sequelize.query(
         `SELECT id FROM classes WHERE id = :classId AND school_id = :schoolId`,
         { replacements: { classId: finalTargetClassId, schoolId } }
       );
       if (!cls) return res.fail('Invalid class ID or access denied');
-    }
-
-    if (new Date(end_date) < new Date(start_date)) {
-      return res.fail('End date cannot be before start date');
     }
 
     const [eventId] = await sequelize.query(`
@@ -286,17 +333,18 @@ exports.create = async (req, res, next) => {
       ) RETURNING id
     `, {
       replacements: {
-        schoolId, sessionId: session_id, title, description, eventType: event_type,
-        startDate: start_date, endDate: end_date, startTime: start_time || null,
-        endTime: end_time || null, isAllDay: is_all_day !== undefined ? is_all_day : true,
+        schoolId, sessionId: session_id, title: String(title).trim(),
+        description: description || null, eventType: event_type,
+        startDate: startStr, endDate: endStr, startTime: cleanStartTime,
+        endTime: cleanEndTime, isAllDay,
         audience: audience || 'everyone', targetClassId: finalTargetClassId,
-        color: color || null, isPublished: is_published || false,
-        notifyOnPublish: notify_on_publish || false, createdBy: userId, updatedBy: userId
+        color: color || null, isPublished: Boolean(is_published),
+        notifyOnPublish: Boolean(notify_on_publish), createdBy: userId, updatedBy: userId
       }
     });
 
     const [[event]] = await sequelize.query(`
-      SELECT ae.*, c.name as target_class_name
+      SELECT ae.*, c.name as target_class_name, false as is_readonly
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.id = :id AND ae.school_id = :schoolId
@@ -342,9 +390,12 @@ exports.update = async (req, res, next) => {
     const userId = req.user.id;
     const updates = req.body;
 
-    // Check ownership and get existing state
+    // Check ownership and get existing state along with session bounds
     const [[existing]] = await sequelize.query(
-      `SELECT * FROM academic_events WHERE id = :id AND school_id = :schoolId`,
+      `SELECT ae.*, s.start_date AS session_start, s.end_date AS session_end
+       FROM academic_events ae
+       JOIN sessions s ON s.id = ae.session_id
+       WHERE ae.id = :id AND ae.school_id = :schoolId`,
       { replacements: { id, schoolId } }
     );
 
@@ -352,26 +403,53 @@ exports.update = async (req, res, next) => {
       return res.fail('Event not found or access denied', [], 404);
     }
 
-    // Sanitize target_class_id if audience is not students
-    const finalAudience = updates.audience !== undefined ? updates.audience : existing.audience;
-    if (finalAudience !== 'students') {
-      updates.target_class_id = null;
+    // Sanitize empty strings & audience-dependent target_class_id
+    const cleanUpdates = { ...updates };
+    if (cleanUpdates.title !== undefined) {
+      cleanUpdates.title = String(cleanUpdates.title).trim();
+      if (!cleanUpdates.title) return res.fail('Title cannot be empty');
     }
+    if (cleanUpdates.description === '') cleanUpdates.description = null;
+    if (cleanUpdates.color === '') cleanUpdates.color = null;
+    if (cleanUpdates.start_time === '') cleanUpdates.start_time = null;
+    if (cleanUpdates.end_time === '') cleanUpdates.end_time = null;
+    if (cleanUpdates.target_class_id === '') cleanUpdates.target_class_id = null;
 
-    // If target_class_id is updated and is not null, validate it
-    if (updates.target_class_id) {
+    const finalAudience = cleanUpdates.audience !== undefined ? cleanUpdates.audience : existing.audience;
+    if (finalAudience !== 'students') {
+      cleanUpdates.target_class_id = null;
+    } else if (cleanUpdates.target_class_id !== undefined && cleanUpdates.target_class_id !== null) {
+      cleanUpdates.target_class_id = Number(cleanUpdates.target_class_id);
       const [[cls]] = await sequelize.query(
         `SELECT id FROM classes WHERE id = :classId AND school_id = :schoolId`,
-        { replacements: { classId: updates.target_class_id, schoolId } }
+        { replacements: { classId: cleanUpdates.target_class_id, schoolId } }
       );
       if (!cls) return res.fail('Invalid class ID or access denied');
     }
 
-    const startDate = updates.start_date || existing.start_date;
-    const endDate = updates.end_date || existing.end_date;
+    const startDate = String(cleanUpdates.start_date || existing.start_date).slice(0, 10);
+    const endDate = String(cleanUpdates.end_date || existing.end_date).slice(0, 10);
+    const sessStart = String(existing.session_start).slice(0, 10);
+    const sessEnd = String(existing.session_end).slice(0, 10);
 
-    if (new Date(endDate) < new Date(startDate)) {
+    if (endDate < startDate) {
       return res.fail('End date cannot be before start date');
+    }
+    if (startDate < sessStart || endDate > sessEnd) {
+      return res.fail(`Event dates must fall within the session window (${sessStart} to ${sessEnd})`);
+    }
+
+    const finalIsAllDay = cleanUpdates.is_all_day !== undefined ? Boolean(cleanUpdates.is_all_day) : existing.is_all_day;
+    if (finalIsAllDay) {
+      cleanUpdates.start_time = null;
+      cleanUpdates.end_time = null;
+    } else {
+      const st = cleanUpdates.start_time !== undefined ? cleanUpdates.start_time : existing.start_time;
+      const et = cleanUpdates.end_time !== undefined ? cleanUpdates.end_time : existing.end_time;
+      if (!st) return res.fail('Start time is required for timed events');
+      if (et && startDate === endDate && et < st) {
+        return res.fail('End time cannot be before start time on the same day');
+      }
     }
 
     const fields = [];
@@ -384,9 +462,9 @@ exports.update = async (req, res, next) => {
     ];
 
     allowedFields.forEach(field => {
-      if (updates[field] !== undefined) {
+      if (cleanUpdates[field] !== undefined) {
         fields.push(`${field} = :${field}`);
-        replacements[field] = updates[field];
+        replacements[field] = cleanUpdates[field];
       }
     });
 
@@ -400,7 +478,7 @@ exports.update = async (req, res, next) => {
       WHERE id = :id AND school_id = :schoolId
     `, { replacements });
 
-    const changes = diffFields(existing, updates, allowedFields);
+    const changes = diffFields(existing, cleanUpdates, allowedFields);
     if (changes.length > 0) {
       await writeAuditLog(sequelize, {
         tableName : 'academic_events',
@@ -412,7 +490,7 @@ exports.update = async (req, res, next) => {
     }
 
     const [[event]] = await sequelize.query(`
-      SELECT ae.*, c.name as target_class_name
+      SELECT ae.*, c.name as target_class_name, false as is_readonly
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.id = :id AND ae.school_id = :schoolId
@@ -501,7 +579,7 @@ exports.togglePublish = async (req, res, next) => {
     );
 
     const [[event]] = await sequelize.query(`
-      SELECT ae.*, c.name as target_class_name
+      SELECT ae.*, c.name as target_class_name, false as is_readonly
       FROM academic_events ae
       LEFT JOIN classes c ON c.id = ae.target_class_id
       WHERE ae.id = :id AND ae.school_id = :schoolId
