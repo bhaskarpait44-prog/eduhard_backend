@@ -337,7 +337,7 @@ async function retroactiveHoliday(sessionId, holidayDate, holidayName, declaredB
       const dayOfWeek = getDayOfWeek(date);
       const colName   = DAY_COLUMN_MAP[dayOfWeek];
       
-      const isWorking = workingDaysRow[colName] && !holidaySet.has(date);
+      const isWorking = (workingDaysRow ? workingDaysRow[colName] : (dayOfWeek !== 0)) && !holidaySet.has(date);
       if (isWorking) currentSum++;
       prefixSum[i] = currentSum;
     });
@@ -516,7 +516,7 @@ async function getAttendanceStatsForEnrollments(enrollmentIds, options = {}, t =
       const dayOfWeek = getDayOfWeek(date);
       const colName   = DAY_COLUMN_MAP[dayOfWeek];
 
-      const isWorking = workingDaysRow[colName] && !holidaySet.has(date);
+      const isWorking = (workingDaysRow ? workingDaysRow[colName] : (dayOfWeek !== 0)) && !holidaySet.has(date);
       if (isWorking) currentSum++;
       prefixSum[i] = currentSum;
     });
@@ -738,7 +738,7 @@ async function saveBulkAttendance({
         // Verify enrollment belongs to class/section/session
         const [[enrollment]] = await sequelize.query(`
           SELECT id FROM enrollments
-          WHERE id = :eid AND class_id = :classId AND section_id = :sectionId AND session_id = :sessionId;
+          WHERE id = :eid AND class_id = :classId AND section_id = :sectionId AND session_id = :sessionId AND status = 'active';
         `, { 
           replacements: { eid, classId, sectionId, sessionId },
           transaction

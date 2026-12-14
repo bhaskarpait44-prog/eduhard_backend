@@ -7,6 +7,7 @@ const sequelize = require('../config/database');
 const redis = require('../config/redis');
 const { notifyClass, notifyAllStudents, sendNotification, notifySubject } = require('../utils/notification');
 const { saveBulkAttendance, getAttendanceStatsForEnrollments } = require('../utils/attendanceCalculator');
+const { invalidateCache } = require('../middlewares/cache');
 
 const TODAY = () => {
   const d = new Date();
@@ -1043,6 +1044,10 @@ exports.attendanceStudents = async (req, res, next) => {
     const { class_id, section_id, date = TODAY(), subject_id = null } = req.query;
     requireFields(req.query, ['class_id', 'section_id']);
 
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+      return res.fail('date must be a valid YYYY-MM-DD date.', [], 422);
+    }
+
     const { session, scope } = await getTeacherContext(req);
     if (!session) {
       return res.fail('No active session found. Cannot proceed with attendance.', [], 422);
@@ -1201,6 +1206,8 @@ exports.markAttendance = async (req, res, next) => {
       updated_enrollment_ids: result.updatedEnrollmentIds,
       edited_existing: result.editedExisting,
     }, `Attendance saved. ${result.insertedCount} marked, ${result.updatedCount} updated, ${result.skippedCount} skipped.`);
+    invalidateCache(req.user.school_id, '/api/attendance*');
+    invalidateCache(req.user.school_id, '/api/dashboard*');
   } catch (err) {
     if (err.name === 'ValidationError' || err.name === 'AttendanceConfigError') {
       return res.fail(err.message, [], err.status || 422);

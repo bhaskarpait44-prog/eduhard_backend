@@ -269,6 +269,10 @@ exports.getClassAttendance = async (req, res, next) => {
     const parsedSectionId = parseOptionalInteger(req.query.section_id);
     const date = req.query.date || TODAY();
 
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+      return res.fail('date must be a valid YYYY-MM-DD date.', [], 422);
+    }
+
     if (parsedClassId == null) {
       return res.fail('class_id must be a valid integer.', [], 422);
     }
@@ -312,6 +316,8 @@ exports.getClassAttendance = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status = 'active'
+        AND s.is_deleted = false
+        AND s.is_active = true
       ORDER BY
         COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer,
         e.roll_number,
@@ -438,6 +444,7 @@ exports.getClassRegister = async (req, res, next) => {
         AND e.class_id = :classId
         AND e.section_id = :sectionId
         AND e.status IN ('active', 'inactive')
+        AND s.is_deleted = false
       GROUP BY e.id, e.roll_number, s.id, s.first_name, s.last_name
       ORDER BY
         COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer,
@@ -528,7 +535,7 @@ exports.downloadRegisterPdf = async (req, res, next) => {
       return res.fail('section_id must be a valid integer.', [], 422);
 
     const sessionId = await resolveSessionId({
-      requestedSessionId: parseInt(session_id, 10),
+      requestedSessionId: parseOptionalInteger(session_id),
       schoolId: req.user.school_id,
       allowLocked: true,
     });
@@ -548,14 +555,16 @@ exports.downloadRegisterPdf = async (req, res, next) => {
       replacements: { schoolId },
       type: sequelize.QueryTypes.SELECT
     }).then(r => r[0]);
+    if (!school) return res.fail('School record not found.', [], 404);
 
     const [[meta]] = await sequelize.query(`
       SELECT c.name AS class_name, sec.name AS section_name, sess.name AS session_name
       FROM classes c
-      JOIN sections sec ON sec.class_id = c.id
+      JOIN sections sec ON sec.id = :sectionId AND sec.class_id = c.id
       JOIN sessions sess ON sess.id = :sessionId
-      WHERE c.id = :classId AND sec.id = :sectionId LIMIT 1;
-    `, { replacements: { classId, sectionId, sessionId } });
+      WHERE c.id = :classId AND c.school_id = :schoolId AND sess.school_id = :schoolId LIMIT 1;
+    `, { replacements: { classId, sectionId, sessionId, schoolId } });
+    if (!meta) return res.fail('Class, section, or session metadata not found.', [], 404);
 
     const [students] = await sequelize.query(`
       SELECT
@@ -564,7 +573,7 @@ exports.downloadRegisterPdf = async (req, res, next) => {
       FROM enrollments e
       JOIN students s ON s.id = e.student_id
       LEFT JOIN attendance a ON a.enrollment_id = e.id AND a.date BETWEEN :fromDate AND :toDate
-      WHERE e.session_id = :sessionId AND e.class_id = :classId AND e.section_id = :sectionId AND e.status IN ('active', 'inactive')
+      WHERE e.session_id = :sessionId AND e.class_id = :classId AND e.section_id = :sectionId AND e.status IN ('active', 'inactive') AND s.is_deleted = false
       GROUP BY e.id, e.roll_number, s.id, s.first_name, s.last_name
       ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D', '', 'g'), ''), '999999')::integer, e.roll_number, s.first_name;
     `, { replacements: { fromDate, toDate, sessionId, classId, sectionId } });
@@ -584,8 +593,10 @@ exports.downloadRegisterPdf = async (req, res, next) => {
     const monthName = new Date(yearNum, monthNum - 1).toLocaleString('default', { month: 'long' });
 
     const drawHeader = () => {
-      doc.fillColor('#0f766e').fontSize(14).font('Helvetica-Bold').text(school.name.toUpperCase(), { align: 'center' });
-      doc.fillColor('#64748b').fontSize(8).font('Helvetica').text(school.address, { align: 'center' });
+      doc.fillColor('#0f766e').fontSize(14).font('Helvetica-Bold').text((school.name || 'School').toUpperCase(), { align: 'center' });
+      if (school.address) {
+        doc.fillColor('#64748b').fontSize(8).font('Helvetica').text(school.address, { align: 'center' });
+      }
       doc.moveDown(0.4);
       doc.fillColor('#1e293b').fontSize(11).font('Helvetica-Bold').text(`MONTHLY ATTENDANCE REGISTER - ${monthName.toUpperCase()} ${yearNum}`, { align: 'center' });
       doc.fontSize(9).text(`Class: ${meta.class_name} (${meta.section_name}) | Session: ${meta.session_name}`, { align: 'center' });
@@ -808,6 +819,7 @@ exports.sessionReport = async (req, res, next) => {
       LEFT JOIN attendance_records ar ON ar.enrollment_id = e.id
       WHERE e.session_id = :session_id
         AND e.status IN ('active', 'inactive')
+        AND s.is_deleted = false
         AND (:class_id IS NULL OR e.class_id = :class_id)
         AND (:section_id IS NULL OR e.section_id = :section_id)
       ORDER BY
@@ -958,6 +970,7 @@ exports.downloadSummaryReportPdf = async (req, res, next) => {
         AND e.section_id = :sectionId
         AND e.status IN ('active', 'inactive')
         AND s.school_id = :schoolId
+        AND s.is_deleted = false
       ORDER BY COALESCE(NULLIF(REGEXP_REPLACE(e.roll_number, '\\D','','g'),''),'999999')::int, s.first_name
     `, { replacements: { sessionId, classId: class_id, sectionId: section_id, schoolId } });
 
